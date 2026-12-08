@@ -1,7 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { keyHint } from "@earendil-works/pi-coding-agent";
+import { DynamicBorder, keyHint } from "@earendil-works/pi-coding-agent";
 import { Type, type Static } from "typebox";
-import { Box, Text, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { Box, Container, SelectList, type SelectItem, Text, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -19,6 +19,7 @@ import {
   muxSetupHint,
   needsShellReadyDelay,
   createSurface,
+  focusSurface,
   sendMessage,
   sendLongCommand,
   pollForExit,
@@ -512,22 +513,34 @@ function formatUsageSegments(stats: SessionStats): string[] {
   return segs;
 }
 
-/** ANSI colors for widget status icons (raw, since the widget bypasses theme). */
+/** ANSI colors for widget status icons. */
 const ICON_GREEN = "\x1b[38;2;126;186;103m";
 const ICON_YELLOW = "\x1b[38;2;214;181;94m";
 const ICON_RED = "\x1b[38;2;224;108;117m";
 const ICON_DIM = "\x1b[38;2;128;128;128m";
 
-/** Map a live status kind to a colored single-char icon for the widget. */
-function widgetIcon(kind: StatusSnapshot["kind"]): string {
+const ACTIVE_SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"] as const;
+const STARTING_SPINNER = ["◐", "◓", "◑", "◒"] as const;
+
+/**
+ * Widget frame counter rollover. A single counter drives both spinners, so the
+ * modulus must be a common multiple of both frame counts (10 Braille, 4
+ * starting): 20 = lcm(10, 4). Wrapping at 10 made the 4-frame starting spinner
+ * jump mid-cycle (10 % 4 = 2), which reads as a stutter.
+ */
+const SPINNER_FRAMES = 20;
+
+/** Map a live status kind to a colored animated icon for the widget. */
+function widgetIcon(kind: StatusSnapshot["kind"], frame = 0): string {
   switch (kind) {
     case "active":
     case "running":
-      return `${ICON_YELLOW}⟳${RST}`;
+      return `${ICON_YELLOW}${ACTIVE_SPINNER[frame % ACTIVE_SPINNER.length]}${RST}`;
     case "stalled":
       return `${ICON_RED}⟳${RST}`;
-    case "waiting":
     case "starting":
+      return `${ICON_DIM}${STARTING_SPINNER[frame % STARTING_SPINNER.length]}${RST}`;
+    case "waiting":
     default:
       return `${ICON_DIM}○${RST}`;
   }
@@ -704,16 +717,30 @@ function formatElapsedMMSS(startTime: number): string {
   return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
 }
 
+type WidgetTheme = {
+  fg(color: "accent" | "muted", text: string): string;
+};
+
 const ACCENT = "\x1b[38;2;77;163;255m";
+const MUTED = "\x1b[38;2;128;128;128m";
 const RST = "\x1b[0m";
+
+function styleAccent(text: string, theme?: WidgetTheme): string {
+  return theme ? theme.fg("accent", text) : `${ACCENT}${text}${RST}`;
+}
+
+function styleMuted(text: string, theme?: WidgetTheme): string {
+  return theme ? theme.fg("muted", text) : `${MUTED}${text}${RST}`;
+}
 
 /**
  * Build a bordered content line: │left          right│
  * Left content is truncated if needed, right is preserved, padded to fill width.
  */
-function borderLine(left: string, right: string, width: number): string {
+function borderLine(left: string, right: string, width: number, theme?: WidgetTheme): string {
   if (width <= 0) return "";
-  if (width === 1) return `${ACCENT}│${RST}`;
+  const side = styleMuted("│", theme);
+  if (width === 1) return side;
 
   // width = total visible chars for the whole line including │ and │
   const contentWidth = Math.max(0, width - 2); // space inside the two │ chars
@@ -724,58 +751,62 @@ function borderLine(left: string, right: string, width: number): string {
   if (rightVis >= contentWidth) {
     const truncRight = truncateToWidth(right, contentWidth);
     const rightPad = Math.max(0, contentWidth - visibleWidth(truncRight));
-    return `${ACCENT}│${RST}${truncRight}${" ".repeat(rightPad)}${ACCENT}│${RST}`;
+    return `${side}${truncRight}${" ".repeat(rightPad)}${side}`;
   }
 
   const maxLeft = Math.max(0, contentWidth - rightVis);
   const truncLeft = truncateToWidth(left, maxLeft);
   const leftVis = visibleWidth(truncLeft);
   const pad = Math.max(0, contentWidth - leftVis - rightVis);
-  return `${ACCENT}│${RST}${truncLeft}${" ".repeat(pad)}${right}${ACCENT}│${RST}`;
+  return `${side}${truncLeft}${" ".repeat(pad)}${right}${side}`;
 }
 
 /**
  * Build the bordered top line: ╭─ Title ──── info ─╮
  * All chars are accounted for within `width`.
  */
-function borderTop(title: string, info: string, width: number): string {
+function borderTop(title: string, info: string, width: number, theme?: WidgetTheme): string {
   if (width <= 0) return "";
-  if (width === 1) return `${ACCENT}╭${RST}`;
+  if (width === 1) return styleAccent("╭", theme);
 
   // ╭─ Title ───...─── info ─╮
-  // overhead: ╭─ (2) + space around title (2) + space around info (2) + ─╮ (2) = but we simplify
   const inner = Math.max(0, width - 2); // inside ╭ and ╮
   const titlePart = `─ ${title} `;
   const infoPart = ` ${info} ─`;
   const fillLen = Math.max(0, inner - titlePart.length - infoPart.length);
   const fill = "─".repeat(fillLen);
   const content = `${titlePart}${fill}${infoPart}`.slice(0, inner).padEnd(inner, "─");
-  return `${ACCENT}╭${content}╮${RST}`;
+  return styleAccent(`╭${content}╮`, theme);
 }
 
 /**
  * Build the bordered bottom line: ╰──────────────────╯
  */
-function borderBottom(width: number): string {
+function borderBottom(width: number, theme?: WidgetTheme): string {
   if (width <= 0) return "";
-  if (width === 1) return `${ACCENT}╰${RST}`;
+  if (width === 1) return styleAccent("╰", theme);
 
   const inner = Math.max(0, width - 2);
-  return `${ACCENT}╰${"─".repeat(inner)}╯${RST}`;
+  return styleAccent(`╰${"─".repeat(inner)}╯`, theme);
 }
 
-function renderSubagentWidgetLines(agents: RunningSubagent[], width: number): string[] {
+function renderSubagentWidgetLines(
+  agents: RunningSubagent[],
+  width: number,
+  theme?: WidgetTheme,
+  frame = 0,
+): string[] {
   const count = agents.length;
   const title = "Subagents";
   const info = `${count} running`;
 
-  const lines: string[] = [borderTop(title, info, width)];
+  const lines: string[] = [borderTop(title, info, width, theme)];
 
   for (const agent of agents) {
     const elapsed = formatElapsedMMSS(agent.startTime);
     const agentTag = agent.agent ? ` (${agent.agent})` : "";
     const snapshot = classifyStatus(agent.statusState, Date.now());
-    const icon = widgetIcon(snapshot.kind);
+    const icon = widgetIcon(snapshot.kind, frame);
     const left = ` ${icon} ${elapsed}  ${agent.name}${agentTag} `;
     const right = statusConfig.enabled
       ? formatWidgetRightLabel(snapshot)
@@ -783,11 +814,29 @@ function renderSubagentWidgetLines(agents: RunningSubagent[], width: number): st
         ? " running… "
         : " starting… ";
 
-    lines.push(borderLine(left, right, width));
+    lines.push(borderLine(left, right, width, theme));
   }
 
-  lines.push(borderBottom(width));
+  lines.push(borderBottom(width, theme));
   return lines;
+}
+
+let widgetFrame = 0;
+
+/** Stop the widget refresh timer (idle widget, session shutdown, tests). */
+function stopWidgetRefresh() {
+  if (!widgetInterval) return;
+  clearInterval(widgetInterval);
+  widgetInterval = null;
+  (globalThis as any)[WIDGET_INTERVAL_KEY] = null;
+}
+
+/** Stop the status supervision timer (session shutdown, tests). */
+function stopStatusRefresh() {
+  if (!statusInterval) return;
+  clearInterval(statusInterval);
+  statusInterval = null;
+  (globalThis as any)[STATUS_INTERVAL_KEY] = null;
 }
 
 function updateWidget() {
@@ -795,21 +844,28 @@ function updateWidget() {
 
   if (runningSubagents.size === 0) {
     latestCtx.ui.setWidget("subagent-status", undefined);
-    if (widgetInterval) {
-      clearInterval(widgetInterval);
-      widgetInterval = null;
-      (globalThis as any)[WIDGET_INTERVAL_KEY] = null;
-    }
+    stopWidgetRefresh();
     return;
   }
 
   latestCtx.ui.setWidget(
     "subagent-status",
-    (_tui: any, _theme: any) => {
+    (tui: any, theme: any) => {
+      let disposed = false;
+      const ticker = setInterval(() => {
+        if (disposed || runningSubagents.size === 0) return;
+        widgetFrame = (widgetFrame + 1) % SPINNER_FRAMES;
+        tui?.requestRender?.();
+      }, 120);
+      ticker.unref?.();
       return {
+        dispose() {
+          disposed = true;
+          clearInterval(ticker);
+        },
         invalidate() {},
         render(width: number) {
-          return renderSubagentWidgetLines(Array.from(runningSubagents.values()), width);
+          return renderSubagentWidgetLines(Array.from(runningSubagents.values()), width, theme, widgetFrame);
         },
       };
     },
@@ -1109,11 +1165,7 @@ function startStatusRefresh(pi: ExtensionAPI) {
 
   statusInterval = setInterval(() => {
     if (runningSubagents.size === 0) {
-      if (statusInterval) {
-        clearInterval(statusInterval);
-        statusInterval = null;
-        (globalThis as any)[STATUS_INTERVAL_KEY] = null;
-      }
+      stopStatusRefresh();
       return;
     }
 
@@ -1194,6 +1246,17 @@ export const __test__ = {
   contextWindowFor,
   formatUsageSegments,
   widgetIcon,
+  ACTIVE_SPINNER,
+  STARTING_SPINNER,
+  SPINNER_FRAMES,
+  borderTop,
+  borderBottom,
+  registerRunningSubagent,
+  findRunningForResume,
+  buildSubagentsSelectorItems,
+  resumeSubagentInteractive,
+  stopWidgetRefresh,
+  stopStatusRefresh,
 };
 
 function startWidgetRefresh() {
@@ -1423,6 +1486,9 @@ async function launchSubagent(
   envParts.push(`PI_SUBAGENT_ID=${shellEscape(id)}`);
   envParts.push(`PI_SUBAGENT_ACTIVITY_FILE=${shellEscape(activityFile)}`);
   envParts.push(`PI_SUBAGENT_SURFACE=${shellEscape(surface)}`);
+  if (process.env.HERDR_PANE_ID) {
+    envParts.push(`PI_SUBAGENT_PARENT_SURFACE=${shellEscape(process.env.HERDR_PANE_ID)}`);
+  }
   const envPrefix = envParts.join(" ") + " ";
 
   // Pass task and skill prompts to the sub-agent.
@@ -1686,6 +1752,345 @@ async function watchSubagent(
   }
 }
 
+/**
+ * Register a launched or resumed child in `runningSubagents` and start the
+ * widget/status refresh loops.
+ *
+ * Every launch path registers through here — fresh spawn, `subagent_message`
+ * resume, and the interactive `/subagents` resume — so the widget, status
+ * watcher, name lookups, and the `/subagents` selector all agree on what is
+ * live. A resumed child that skips registration is invisible to the selector,
+ * which then launches a second process against the same session file.
+ */
+function registerRunningSubagent(
+  running: RunningSubagent,
+  pi?: ExtensionAPI | null,
+): RunningSubagent {
+  runningSubagents.set(running.id, running);
+  startWidgetRefresh();
+  if (pi) startStatusRefresh(pi);
+  return running;
+}
+
+/**
+ * Find a running subagent that already owns `name` or `sessionFile`.
+ *
+ * Two processes mutating one `.jsonl` corrupt it, so a resume of a child that
+ * is already live must focus its pane instead of launching a duplicate.
+ */
+function findRunningForResume(
+  name: string,
+  sessionFile?: string | null,
+): RunningSubagent | undefined {
+  const wanted = sessionFile ? resolve(sessionFile) : null;
+  return Array.from(runningSubagents.values()).find(
+    (running) => running.name === name || (wanted != null && resolve(running.sessionFile) === wanted),
+  );
+}
+
+/**
+ * Watch an interactively resumed child for lifecycle cleanup only.
+ *
+ * Unlike a spawn or a `subagent_message` resume, the user drives this pane and
+ * answers it directly, so no `subagent_result` goes to the parent.
+ * `watchSubagent()` still removes the entry from `runningSubagents` and closes
+ * the pane when the child exits; without that the selector would keep offering
+ * to focus a dead surface and the widget would show it as running forever.
+ */
+function watchInteractiveResume(running: RunningSubagent): void {
+  const watcherAbort = new AbortController();
+  running.abortController = watcherAbort;
+  watchSubagent(running, watcherAbort.signal)
+    .catch(() => undefined)
+    .then(() => {
+      updateWidget();
+      if (runningSubagents.size === 0) {
+        stopWidgetRefresh();
+        stopStatusRefresh();
+      }
+    });
+}
+
+/** Terminal side effects of an interactive resume, injectable for tests. */
+interface InteractiveResumeMux {
+  createSurface(name: string): string;
+  sendLongCommand(
+    surface: string,
+    command: string,
+    options?: { scriptPath?: string; scriptPreamble?: string },
+  ): void;
+  focusSurface(surface: string): void;
+}
+
+const defaultInteractiveResumeMux: InteractiveResumeMux = {
+  createSurface,
+  sendLongCommand,
+  focusSurface,
+};
+
+type InteractiveResumeOutcome =
+  | { status: "resumed"; running: RunningSubagent }
+  | { status: "focused"; running: RunningSubagent }
+  | { status: "error"; error: string };
+
+type InteractiveResumeOptions = {
+  /** Terminal side effects. Defaults to the real herdr calls. */
+  mux?: InteractiveResumeMux;
+  /** Shell-ready delay. Defaults to getShellReadyDelayMs(). */
+  delay?: () => Promise<void>;
+  /** Cleanup watcher registration. Defaults to watchInteractiveResume(). */
+  watch?: (running: RunningSubagent) => void;
+  /** Extension API for status supervision. Defaults to latestPi. */
+  pi?: ExtensionAPI | null;
+};
+
+/**
+ * Build the `/subagents` selector entries: live children first (selecting one
+ * focuses its pane), then finished-but-resumable registry entries (selecting
+ * one resumes it).
+ *
+ * A child that is live is never offered as a `resume:` entry: resuming it would
+ * start a second process against the same session file. Keep this in sync with
+ * `resumeSubagentInteractive()`, which refuses the same duplicate.
+ */
+function buildSubagentsSelectorItems(options: {
+  registry: Record<string, { sessionFile?: string | null }>;
+  parentSurface?: string | null;
+  now?: number;
+  sessionFileExists?: (path: string) => boolean;
+  readLoadout?: (sessionFile: string) => SubagentLoadout | null;
+}): SelectItem[] {
+  const items: SelectItem[] = [];
+  if (options.parentSurface) {
+    items.push({
+      value: "__main__",
+      label: "main",
+      description: "Return to parent orchestrator",
+    });
+  }
+
+  const liveNames = new Set<string>();
+  const now = options.now ?? Date.now();
+  for (const running of runningSubagents.values()) {
+    liveNames.add(running.name);
+    const snapshot = classifyStatus(running.statusState, now);
+    const agentTag = running.agent ? ` (${running.agent})` : "";
+    items.push({
+      value: `live:${running.id}`,
+      label: `${running.name}${agentTag}  ${snapshot.kind.padEnd(8)}  ${formatElapsedMMSS(running.startTime)}`,
+      description: `Focus live pane (${running.surface})`,
+    });
+  }
+
+  const sessionFileExists = options.sessionFileExists ?? existsSync;
+  const readLoadout = options.readLoadout ?? readSubagentLoadout;
+  for (const [name, entry] of Object.entries(options.registry)) {
+    if (liveNames.has(name)) continue;
+    const exists = !!entry.sessionFile && sessionFileExists(entry.sessionFile);
+    const loadout = exists && entry.sessionFile ? readLoadout(entry.sessionFile) : null;
+    const agentTag = loadout?.agent ? ` (${loadout.agent})` : "";
+    const modelTag = loadout?.model ? `  ${loadout.model}` : "";
+    items.push({
+      value: `resume:${name}`,
+      label: `${name}${agentTag}  ${"exited".padEnd(8)}${modelTag}`,
+      description: exists ? "Resume session in a new pane" : "Session file missing",
+    });
+  }
+
+  return items;
+}
+
+/**
+ * In-flight interactive resumes, keyed by resolved session file.
+ *
+ * Two `/subagents` selections of the same finished child can both pass the
+ * `runningSubagents` check before either registers, create two panes, and run
+ * two `pi` processes against one `.jsonl`. The first call reserves the session
+ * here before its first `await`; a concurrent call waits on the reservation and
+ * focuses the pane the winner launched instead of starting a duplicate.
+ */
+const pendingInteractiveResumes = new Map<
+  string,
+  { name: string; outcome: Promise<InteractiveResumeOutcome> }
+>();
+
+/**
+ * Find an in-flight interactive resume for `name` or `sessionFile`.
+ *
+ * Mirrors `findRunningForResume()` so the reservation covers both keys a
+ * concurrent selection might match on.
+ */
+function findPendingInteractiveResume(
+  name: string,
+  sessionFile: string,
+): Promise<InteractiveResumeOutcome> | undefined {
+  const wanted = resolve(sessionFile);
+  for (const [key, pending] of pendingInteractiveResumes) {
+    if (pending.name === name || key === wanted) return pending.outcome;
+  }
+  return undefined;
+}
+
+/**
+ * Resume a finished subagent interactively (no auto-exit) and focus its pane.
+ *
+ * The resumed child is registered in `runningSubagents` like any other launch,
+ * so reopening `/subagents` lists it as live and re-selecting it focuses the
+ * existing pane instead of starting a second process on the same session.
+ */
+async function resumeSubagentInteractive(
+  name: string,
+  ctx: Pick<ExtensionContext, "sessionManager" | "ui">,
+  options: InteractiveResumeOptions = {},
+): Promise<InteractiveResumeOutcome> {
+  const mux = options.mux ?? defaultInteractiveResumeMux;
+  const delay =
+    options.delay ?? (() => new Promise<void>((r) => setTimeout(r, getShellReadyDelayMs())));
+  const watch = options.watch ?? watchInteractiveResume;
+  const pi = options.pi === undefined ? latestPi : options.pi;
+
+  const parentArtifactDir = getArtifactDir(
+    ctx.sessionManager.getSessionDir(),
+    ctx.sessionManager.getSessionId(),
+  );
+  const entry = resolveNameInRegistry(parentArtifactDir, name);
+  if (!entry) {
+    return { status: "error", error: `Subagent "${name}" is not registered in this session` };
+  }
+  const sessionPath = entry.sessionFile;
+  if (!sessionPath || !existsSync(sessionPath)) {
+    return { status: "error", error: `Session file for "${name}" is missing (${sessionPath})` };
+  }
+
+  // Already live: focus it. Two processes writing one session file corrupt it.
+  const live = findRunningForResume(name, sessionPath);
+  if (live) {
+    mux.focusSurface(live.surface);
+    return { status: "focused", running: live };
+  }
+
+  // A concurrent selection of the same child may still be launching. Wait for
+  // it and focus the pane it created instead of launching a duplicate process.
+  const pending = findPendingInteractiveResume(name, sessionPath);
+  if (pending) {
+    const outcome = await pending;
+    if (outcome.status === "resumed") {
+      mux.focusSurface(outcome.running.surface);
+      return { status: "focused", running: outcome.running };
+    }
+    return outcome;
+  }
+
+  const loadout = readSubagentLoadout(sessionPath);
+  if (!loadout) {
+    return {
+      status: "error",
+      error: `Cannot safely resume "${name}": missing .loadout.json snapshot`,
+    };
+  }
+
+  // Reserve the session synchronously, before the first `await`, so a second
+  // call arriving during `delay()`/launching sees this resume in flight
+  // instead of racing past the `runningSubagents` check above.
+  const reservationKey = resolve(sessionPath);
+  let settleReservation!: (outcome: InteractiveResumeOutcome) => void;
+  const reservation = new Promise<InteractiveResumeOutcome>((resolveOutcome) => {
+    settleReservation = resolveOutcome;
+  });
+  pendingInteractiveResumes.set(reservationKey, { name, outcome: reservation });
+
+  try {
+    const id = Math.random().toString(16).slice(2, 10);
+    const startTime = Date.now();
+    const surface = mux.createSurface(name);
+    await delay();
+
+    // Activity snapshot so the widget/status watcher can classify this child the
+    // same way it classifies a freshly spawned one.
+    const activityFile = getSubagentActivityFile(parentArtifactDir, id);
+    mkdirSync(dirname(activityFile), { recursive: true });
+
+    const parts = ["pi", "--session", shellEscape(sessionPath)];
+    const subagentDonePath = join(SUBAGENTS_DIR, "subagent-done.ts");
+    parts.push("-e", shellEscape(subagentDonePath));
+    applySandboxToParts(parts, loadout, { artifactDir: parentArtifactDir, name });
+
+    const envParts: string[] = [];
+    const resumeAgentDir = loadout.agentDir ?? process.env.PI_CODING_AGENT_DIR ?? null;
+    if (resumeAgentDir) envParts.push(`PI_CODING_AGENT_DIR=${shellEscape(resumeAgentDir)}`);
+    if (loadout.spawnable && loadout.spawnable.length > 0) {
+      envParts.push(`PI_SUBAGENT_ALLOWED=${shellEscape(loadout.spawnable.join(","))}`);
+    }
+    if (loadout.agent) envParts.push(`PI_SUBAGENT_AGENT=${shellEscape(loadout.agent)}`);
+    envParts.push(`PI_SUBAGENT_NAME=${shellEscape(name)}`);
+    envParts.push(`PI_SUBAGENT_SESSION=${shellEscape(sessionPath)}`);
+    envParts.push(`PI_SUBAGENT_SURFACE=${shellEscape(surface)}`);
+    envParts.push(`PI_SUBAGENT_ID=${shellEscape(id)}`);
+    envParts.push(`PI_SUBAGENT_ACTIVITY_FILE=${shellEscape(activityFile)}`);
+    if (process.env.HERDR_PANE_ID) {
+      envParts.push(`PI_SUBAGENT_PARENT_SURFACE=${shellEscape(process.env.HERDR_PANE_ID)}`);
+    }
+
+    const cdPrefix = loadout.cwd ? `cd ${shellEscape(loadout.cwd)} && ` : "";
+    // The trailing sentinel is what pollForExit() watches for, so the watcher can
+    // drop this child from `runningSubagents` once the pane exits.
+    const command = `${cdPrefix}${envParts.join(" ")} ${parts.join(" ")}; echo '__SUBAGENT_DONE_'$?'__'`;
+    const safeName =
+      name
+        .toLowerCase()
+        .replace(/[^a-z0-9\s-]/g, "")
+        .replace(/\s+/g, "-")
+        .replace(/-+/g, "-")
+        .replace(/^-|-$/g, "") || "resume";
+    const scriptPath = join(parentArtifactDir, "subagent-scripts", `${safeName}-open-${Date.now()}.sh`);
+    mux.sendLongCommand(surface, command, {
+      scriptPath,
+      scriptPreamble: `# Interactive resume for ${name}\n# Session: ${sessionPath}\n# Surface: ${surface}`,
+    });
+
+    // Register and watch BEFORE focusing: the pane is already launched, so a
+    // focus failure must not leave the child untracked (a later selection would
+    // then launch a duplicate against the same session file).
+    const running: RunningSubagent = {
+      id,
+      name,
+      task: "",
+      agent: loadout.agent ?? undefined,
+      surface,
+      startTime,
+      sessionFile: sessionPath,
+      activityFile,
+      interactive: true,
+      statusState: createStatusState({ source: "pi", startTimeMs: startTime }),
+    };
+    registerRunningSubagent(running, pi);
+    watch(running);
+
+    // Best effort: the child is launched and tracked, so a focus failure must
+    // not turn an otherwise successful resume into an error.
+    try {
+      mux.focusSurface(surface);
+    } catch {
+      // Ignore: the pane exists; only bringing it to the foreground failed.
+    }
+
+    const outcome: InteractiveResumeOutcome = { status: "resumed", running };
+    settleReservation(outcome);
+    return outcome;
+  } catch (err) {
+    const outcome: InteractiveResumeOutcome = {
+      status: "error",
+      error: `Failed to resume "${name}": ${(err as Error)?.message ?? String(err)}`,
+    };
+    settleReservation(outcome);
+    return outcome;
+  } finally {
+    // Release the reservation once the launch settles (succeeded or failed) so
+    // a later retry can reserve the session again.
+    pendingInteractiveResumes.delete(reservationKey);
+  }
+}
+
 export default function subagentsExtension(pi: ExtensionAPI) {
   latestPi = pi;
   // Capture the UI context for widget updates
@@ -1703,16 +2108,8 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 
   // Clean up on session shutdown
   pi.on("session_shutdown", (_event, _ctx) => {
-    if (widgetInterval) {
-      clearInterval(widgetInterval);
-      widgetInterval = null;
-      (globalThis as any)[WIDGET_INTERVAL_KEY] = null;
-    }
-    if (statusInterval) {
-      clearInterval(statusInterval);
-      statusInterval = null;
-      (globalThis as any)[STATUS_INTERVAL_KEY] = null;
-    }
+    stopWidgetRefresh();
+    stopStatusRefresh();
     const moduleAbort = (globalThis as any)[POLL_ABORT_KEY] as AbortController | undefined;
     if (moduleAbort) moduleAbort.abort();
     for (const [_id, agent] of runningSubagents) {
@@ -2254,6 +2651,9 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         resumeEnvParts.push(`PI_SUBAGENT_SESSION=${shellEscape(sessionPath)}`);
         resumeEnvParts.push(`PI_SUBAGENT_ID=${shellEscape(id)}`);
         resumeEnvParts.push(`PI_SUBAGENT_ACTIVITY_FILE=${shellEscape(activityFile)}`);
+        if (process.env.HERDR_PANE_ID) {
+          resumeEnvParts.push(`PI_SUBAGENT_PARENT_SURFACE=${shellEscape(process.env.HERDR_PANE_ID)}`);
+        }
         if (autoExit) {
           resumeEnvParts.push(`PI_SUBAGENT_AUTO_EXIT=1`);
         }
@@ -2285,7 +2685,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           ].join("\n"),
         });
 
-        // Register as a running subagent for widget tracking
+        // Register as a running subagent for widget/selector tracking
         const running: RunningSubagent = {
           id,
           name,
@@ -2301,9 +2701,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
             startTimeMs: startTime,
           }),
         };
-        runningSubagents.set(id, running);
-        startWidgetRefresh();
-        startStatusRefresh(pi);
+        registerRunningSubagent(running, pi);
 
         // Fire-and-forget watcher
         const watcherAbort = new AbortController();
@@ -2370,33 +2768,128 @@ export default function subagentsExtension(pi: ExtensionAPI) {
       },
     });
 
-  // /subagent command — spawn a subagent by name
-  pi.registerCommand("subagent", {
-    description: "Spawn a subagent: /subagent <agent> <task>",
+  // Spawn helper for /subagents <agent> [task]
+  const handleSpawnCommand = (args: string, ctx: ExtensionContext) => {
+    const trimmed = args.trim();
+    if (!trimmed) {
+      ctx.ui.notify("Usage: /subagents <agent> [task]", "warning");
+      return;
+    }
+
+    const spaceIdx = trimmed.indexOf(" ");
+    const agentName = spaceIdx === -1 ? trimmed : trimmed.slice(0, spaceIdx);
+    const task = spaceIdx === -1 ? "" : trimmed.slice(spaceIdx + 1).trim();
+
+    const defs = loadAgentDefaults(agentName);
+    if (!defs) {
+      ctx.ui.notify(
+        `Agent "${agentName}" not found in ~/.pi/agent/agents/ or .pi/agents/`,
+        "error",
+      );
+      return;
+    }
+
+    const taskText = task || `You are the ${agentName} agent. Wait for instructions.`;
+    const displayName = agentName[0].toUpperCase() + agentName.slice(1);
+    const toolCall = `Use subagent with agent: "${agentName}", name: "${displayName}", task: ${JSON.stringify(taskText)}`;
+    pi.sendUserMessage(toolCall);
+  };
+
+  // Resume a finished subagent interactively (no auto-exit), register it as
+  // running, and focus its pane.
+  const resumeInteractiveFromSelector = async (name: string, ctx: ExtensionContext) => {
+    const outcome = await resumeSubagentInteractive(name, ctx, { pi });
+    if (outcome.status === "error") {
+      ctx.ui.notify(outcome.error, "error");
+      return;
+    }
+    if (outcome.status === "focused") {
+      ctx.ui.notify(`Subagent "${name}" is already running — focused its pane`, "info");
+    }
+  };
+
+  // Interactive selector for /subagents (no args)
+  const openSubagentsSelector = async (ctx: ExtensionContext) => {
+    if (!ctx.hasUI) {
+      ctx.ui.notify("/subagents requires interactive mode", "error");
+      return;
+    }
+    const sessionDir = ctx.sessionManager?.getSessionDir?.();
+    const sessionId = ctx.sessionManager?.getSessionId?.();
+    const registry =
+      sessionDir && sessionId ? readNameRegistry(getArtifactDir(sessionDir, sessionId)) : {};
+    const items = buildSubagentsSelectorItems({
+      registry,
+      parentSurface: process.env.PI_SUBAGENT_PARENT_SURFACE,
+    });
+
+    if (items.length === 0) {
+      ctx.ui.notify("No subagents spawned by this session", "info");
+      return;
+    }
+
+    const selected = await ctx.ui.custom<string | undefined>((tui, theme, _keybindings, done) => {
+      const list = new SelectList(items, Math.min(items.length, 10), {
+        selectedPrefix: (text) => theme.fg("accent", text),
+        selectedText: (text) => theme.fg("accent", text),
+        description: (text) => theme.fg("muted", text),
+        scrollInfo: (text) => theme.fg("dim", text),
+        noMatch: (text) => theme.fg("warning", text),
+      });
+      list.onSelect = (item) => done(item.value);
+      list.onCancel = () => done(undefined);
+      const container = new Container();
+      container.addChild(new DynamicBorder((text) => theme.fg("accent", text)));
+      container.addChild(new Text(theme.fg("accent", theme.bold("Subagents")), 1, 0));
+      container.addChild(list);
+      container.addChild(new Text(theme.fg("dim", "enter focus/resume · esc cancel"), 1, 0));
+      container.addChild(new DynamicBorder((text) => theme.fg("accent", text)));
+      return {
+        render: (width) => container.render(width),
+        invalidate: () => container.invalidate(),
+        handleInput: (data) => {
+          list.handleInput(data);
+          tui.requestRender();
+        },
+      };
+    });
+
+    if (!selected) return;
+    const parentSurface = process.env.PI_SUBAGENT_PARENT_SURFACE;
+    try {
+      if (selected === "__main__" && parentSurface) {
+        focusSurface(parentSurface);
+        return;
+      }
+      if (selected.startsWith("live:")) {
+        const id = selected.slice("live:".length);
+        const running = runningSubagents.get(id);
+        if (!running) {
+          ctx.ui.notify("Subagent is no longer running", "warning");
+          return;
+        }
+        focusSurface(running.surface);
+        return;
+      }
+      if (selected.startsWith("resume:")) {
+        const name = selected.slice("resume:".length);
+        await resumeInteractiveFromSelector(name, ctx);
+      }
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      ctx.ui.notify(`Could not switch to subagent: ${msg}`, "error");
+    }
+  };
+
+  // /subagents command — no args: interactive switcher; with args: spawn
+  pi.registerCommand("subagents", {
+    description: "Switch/resume subagents, or spawn: /subagents [agent] [task]",
     handler: async (args, ctx) => {
-      const trimmed = args.trim();
-      if (!trimmed) {
-        ctx.ui.notify("Usage: /subagent <agent> [task]", "warning");
+      if (args.trim()) {
+        handleSpawnCommand(args, ctx);
         return;
       }
-
-      const spaceIdx = trimmed.indexOf(" ");
-      const agentName = spaceIdx === -1 ? trimmed : trimmed.slice(0, spaceIdx);
-      const task = spaceIdx === -1 ? "" : trimmed.slice(spaceIdx + 1).trim();
-
-      const defs = loadAgentDefaults(agentName);
-      if (!defs) {
-        ctx.ui.notify(
-          `Agent "${agentName}" not found in ~/.pi/agent/agents/ or .pi/agents/`,
-          "error",
-        );
-        return;
-      }
-
-      const taskText = task || `You are the ${agentName} agent. Wait for instructions.`;
-      const displayName = agentName[0].toUpperCase() + agentName.slice(1);
-      const toolCall = `Use subagent with agent: "${agentName}", name: "${displayName}", task: ${JSON.stringify(taskText)}`;
-      pi.sendUserMessage(toolCall);
+      await openSubagentsSelector(ctx);
     },
   });
 

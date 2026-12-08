@@ -1902,15 +1902,25 @@ describe("herdr.ts interpretExitSidecar", () => {
   });
 });
 describe("commands", () => {
-  it("/subagent emits a spawn tool call for a known agent", () => {
-    const { api, registeredCommands, sentUserMessages } = createMockExtensionApi();
+  it("does not register the removed /subagent alias", () => {
+    const { api, registeredCommands } = createMockExtensionApi();
 
     (subagentsModule as any).default(api);
 
     const subagent = registeredCommands.find((command) => command.name === "subagent");
-    assert.ok(subagent, "expected /subagent to be registered");
+    assert.equal(subagent, undefined, "expected /subagent not to be registered");
+  });
 
-    subagent.handler("scout map the auth code", {
+  it("/subagents with args emits a spawn tool call", async () => {
+    const { api, registeredCommands, sentUserMessages } = createMockExtensionApi();
+
+    (subagentsModule as any).default(api);
+
+    const subagents = registeredCommands.find((command) => command.name === "subagents");
+    assert.ok(subagents, "expected /subagents to be registered");
+
+    await subagents.handler("scout map the auth code", {
+      hasUI: true,
       ui: { notify() {} },
     });
 
@@ -1919,11 +1929,267 @@ describe("commands", () => {
     assert.match(sentUserMessages[0], /map the auth code/);
   });
 
+  it("/subagents without args notifies when no subagents exist", async () => {
+    const { api, registeredCommands } = createMockExtensionApi();
+    (subagentsModule as any).default(api);
+    const subagents = registeredCommands.find((command) => command.name === "subagents");
+    assert.ok(subagents, "expected /subagents to be registered");
+
+    const notes: Array<[string, string]> = [];
+    await subagents.handler("", {
+      hasUI: true,
+      sessionManager: {
+        getSessionDir: () => "/tmp/nonexistent-subagents-test-dir",
+        getSessionId: () => "sess-none",
+      },
+      ui: {
+        notify(msg: string, level: string) {
+          notes.push([msg, level]);
+        },
+      },
+    });
+
+    assert.equal(notes.length, 1);
+    assert.match(notes[0][0], /No subagents spawned/);
+  });
+
   it("does not register the removed /iterate or /plan commands", () => {
     const { api, registeredCommands } = createMockExtensionApi();
     (subagentsModule as any).default(api);
     assert.equal(registeredCommands.find((c) => c.name === "iterate"), undefined);
     assert.equal(registeredCommands.find((c) => c.name === "plan"), undefined);
+  });
+});
+
+describe("interactive /subagents resume", () => {
+  const testApi = (subagentsModule as any).__test__;
+
+  const resumeLoadout: SubagentLoadout = {
+    agent: "worker",
+    toolAllowlist: "read,write,edit,safe_bash",
+    model: "openrouter/z-ai/glm-5.2",
+    thinking: "medium",
+    systemPromptMode: "append",
+    identity: "You are a worker agent.",
+    spawnable: ["scout"],
+    autoExit: false,
+    cwd: "/work/dir",
+    agentDir: "/home/u/.pi/agent",
+  };
+
+  const PARENT_SESSION_ID = "sess-parent";
+
+  function makeResumeFixture() {
+    const root = createTestDir();
+    const sessionDir = join(root, "sessions");
+    const artifactDir = join(sessionDir, "artifacts", PARENT_SESSION_ID);
+    mkdirSync(artifactDir, { recursive: true });
+
+    const sessionFile = join(root, "worker.jsonl");
+    writeFileSync(sessionFile, JSON.stringify(SESSION_HEADER) + "\n", "utf8");
+    writeSubagentLoadout(sessionFile, resumeLoadout);
+    registerName(artifactDir, "worker", { sessionFile, sessionId: "sess-worker" });
+
+    const created: string[] = [];
+    const focused: string[] = [];
+    const commands: string[] = [];
+    const watched: string[] = [];
+    const mux = {
+      createSurface(name: string) {
+        created.push(name);
+        return `surface-${created.length}`;
+      },
+      sendLongCommand(_surface: string, command: string) {
+        commands.push(command);
+      },
+      focusSurface(surface: string) {
+        focused.push(surface);
+      },
+    };
+    const notices: Array<[string, string]> = [];
+    const ctx = {
+      sessionManager: {
+        getSessionDir: () => sessionDir,
+        getSessionId: () => PARENT_SESSION_ID,
+      },
+      ui: {
+        notify(message: string, level: string) {
+          notices.push([message, level]);
+        },
+      },
+    };
+    const options = {
+      mux,
+      delay: async () => {},
+      watch: (running: any) => {
+        watched.push(running.surface);
+      },
+      pi: null,
+    };
+
+    const cleanup = () => {
+      for (const id of Array.from(testApi.runningSubagents.keys())) {
+        testApi.runningSubagents.delete(id);
+      }
+      testApi.stopWidgetRefresh();
+      testApi.stopStatusRefresh();
+      rmSync(root, { recursive: true, force: true });
+    };
+
+    return { root, sessionDir, artifactDir, sessionFile, created, focused, commands, watched, mux, ctx, options, notices, cleanup };
+  }
+
+  it("registers an interactively resumed child in runningSubagents", async () => {
+    const fixture = makeResumeFixture();
+    try {
+      const outcome = await testApi.resumeSubagentInteractive("worker", fixture.ctx, fixture.options);
+
+      assert.equal(outcome.status, "resumed");
+      const running = outcome.running;
+      assert.equal(running.name, "worker");
+      assert.equal(running.agent, "worker");
+      assert.equal(running.surface, "surface-1");
+      assert.equal(running.sessionFile, fixture.sessionFile);
+      assert.equal(running.interactive, true);
+      assert.ok(running.statusState, "expected a status state for the widget");
+
+      // The whole point of the fix: the resumed child is visible to the widget,
+      // status watcher and `/subagents` selector.
+      assert.equal(testApi.runningSubagents.get(running.id), running);
+      assert.equal(testApi.runningSubagents.size, 1);
+      assert.equal(testApi.findRunningForResume("worker"), running);
+      assert.equal(testApi.findRunningForResume("other", fixture.sessionFile), running);
+
+      assert.equal(fixture.watched.length, 1, "expected a cleanup watcher for the resumed child");
+      assert.deepEqual(fixture.focused, ["surface-1"]);
+
+      // The exit sentinel is what lets the watcher drop the entry on exit, and
+      // the activity file keeps the status snapshot accurate while it runs.
+      const command = fixture.commands[0];
+      assert.match(command, /echo '__SUBAGENT_DONE_'\$\?'__'/);
+      assert.match(command, new RegExp(`PI_SUBAGENT_ID='?${running.id}`));
+      assert.match(command, /PI_SUBAGENT_ACTIVITY_FILE=/);
+      assert.match(command, /cd '\/work\/dir' &&/);
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
+  it("focuses the live pane instead of spawning a duplicate on re-select", async () => {
+    const fixture = makeResumeFixture();
+    try {
+      const first = await testApi.resumeSubagentInteractive("worker", fixture.ctx, fixture.options);
+      assert.equal(first.status, "resumed");
+
+      // Selecting the same child again (reopen /subagents → select it) must not
+      // launch a second process against the same session file.
+      const second = await testApi.resumeSubagentInteractive("worker", fixture.ctx, fixture.options);
+      assert.equal(second.status, "focused");
+      assert.equal(second.running, first.running);
+      assert.equal(fixture.created.length, 1, "expected no second pane to be created");
+      assert.equal(fixture.commands.length, 1, "expected no second launch command");
+      assert.deepEqual(fixture.focused, ["surface-1", "surface-1"]);
+      assert.equal(testApi.runningSubagents.size, 1);
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
+  it("deduplicates concurrent resumes of the same session", async () => {
+    const fixture = makeResumeFixture();
+    try {
+      // Both calls pass the `runningSubagents` check before either registers.
+      // The reservation must make the loser wait and focus, not launch again.
+      const [first, second] = await Promise.all([
+        testApi.resumeSubagentInteractive("worker", fixture.ctx, fixture.options),
+        testApi.resumeSubagentInteractive("worker", fixture.ctx, fixture.options),
+      ]);
+
+      assert.equal(fixture.created.length, 1, "expected exactly one pane to be created");
+      assert.equal(fixture.commands.length, 1, "expected exactly one launch command");
+      assert.equal(testApi.runningSubagents.size, 1);
+      assert.deepEqual(
+        [first.status, second.status],
+        ["resumed", "focused"],
+        "expected the loser of the race to focus, not resume again",
+      );
+      assert.equal(second.running, first.running);
+      assert.equal(second.running.surface, "surface-1");
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
+  it("keeps a launched child tracked and watched when focusing its pane fails", async () => {
+    const fixture = makeResumeFixture();
+    try {
+      const failingMux = {
+        ...fixture.mux,
+        focusSurface() {
+          throw new Error("focus failed");
+        },
+      };
+      const outcome = await testApi.resumeSubagentInteractive("worker", fixture.ctx, {
+        ...fixture.options,
+        mux: failingMux,
+      });
+
+      // The child was already launched, so a focus error must not fail the
+      // resume nor leave the process untracked/unwatched.
+      assert.equal(outcome.status, "resumed");
+      assert.equal(fixture.commands.length, 1);
+      assert.equal(testApi.runningSubagents.size, 1);
+      assert.equal(fixture.watched.length, 1, "expected the cleanup watcher to be installed");
+
+      // A subsequent selection must focus the tracked pane, not launch again.
+      const second = await testApi.resumeSubagentInteractive("worker", fixture.ctx, fixture.options);
+      assert.equal(second.status, "focused");
+      assert.equal(second.running, outcome.running);
+      assert.equal(fixture.created.length, 1, "expected no second pane to be created");
+      assert.equal(fixture.commands.length, 1, "expected no second launch command");
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
+  it("lists a resumed child as live in /subagents, and as resumable again once it exits", async () => {
+    const fixture = makeResumeFixture();
+    try {
+      const outcome = await testApi.resumeSubagentInteractive("worker", fixture.ctx, fixture.options);
+      const registry = { worker: { sessionFile: fixture.sessionFile } };
+
+      const items = testApi.buildSubagentsSelectorItems({ registry });
+      assert.deepEqual(
+        items.map((item: any) => item.value),
+        [`live:${outcome.running.id}`],
+        "expected the resumed child to be offered as a live pane, not a resume",
+      );
+      assert.match(items[0].description, /Focus live pane/);
+
+      // Simulate the child exiting: the cleanup watcher removes the entry, after
+      // which the selector offers the finished session for resume again.
+      testApi.runningSubagents.delete(outcome.running.id);
+      const afterExit = testApi.buildSubagentsSelectorItems({
+        registry,
+        readLoadout: () => resumeLoadout,
+      });
+      assert.deepEqual(afterExit.map((item: any) => item.value), ["resume:worker"]);
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
+  it("reports a resume error without touching runningSubagents for unknown names", async () => {
+    const fixture = makeResumeFixture();
+    try {
+      const outcome = await testApi.resumeSubagentInteractive("nope", fixture.ctx, fixture.options);
+      assert.equal(outcome.status, "error");
+      assert.match(outcome.error, /not registered/);
+      assert.equal(testApi.runningSubagents.size, 0);
+      assert.equal(fixture.created.length, 0);
+    } finally {
+      fixture.cleanup();
+    }
   });
 });
 
@@ -2700,6 +2966,42 @@ describe("subagents widget rendering", () => {
       }
     }
   });
+  it("uses theme accent for top/bottom borders, muted for side borders, and animated spinner frames", () => {
+    const testApi = (subagentsModule as any).__test__;
+    const calls: Array<{ color: string; text: string }> = [];
+    const theme = {
+      fg(color: "accent" | "muted", text: string) {
+        calls.push({ color, text });
+        return `<${color}>${text}</${color}>`;
+      },
+    };
+    const startTime = Date.now() - 5_000;
+    const statusState = createStatusState({ source: "claude", startTimeMs: startTime });
+    const lines = testApi.renderSubagentWidgetLines(
+      [
+        {
+          id: "a1",
+          name: "worker-1",
+          task: "",
+          surface: "s1",
+          startTime,
+          sessionFile: "sess1",
+          cli: "claude",
+          statusState,
+        },
+      ],
+      48,
+      theme,
+      3,
+    );
+
+    assert.ok(lines[0].startsWith("<accent>╭"), `expected accent top border, got ${lines[0]}`);
+    assert.ok(lines[1].startsWith("<muted>│</muted>"), `expected muted side border, got ${lines[1]}`);
+    assert.ok(lines[1].includes(testApi.ACTIVE_SPINNER[3]), `expected frame 3 Braille spinner in ${lines[1]}`);
+    assert.ok(lines[2].startsWith("<accent>╰"), `expected accent bottom border, got ${lines[2]}`);
+    assert.ok(calls.some((c) => c.color === "accent"));
+    assert.ok(calls.some((c) => c.color === "muted" && c.text === "│"));
+  });
 });
 
 describe("subagent display helpers", () => {
@@ -2766,14 +3068,60 @@ describe("subagent display helpers", () => {
   });
 
   describe("widgetIcon", () => {
-    it("maps active/running to a glyph and waiting/starting to another", () => {
+    it("maps active/running to Braille spinner, starting to quarter-circle spinner, stalled to red ⟳, waiting to ○", () => {
       const strip = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, "");
-      assert.equal(strip(testApi.widgetIcon("active")), "⟳");
-      assert.equal(strip(testApi.widgetIcon("running")), "⟳");
-      assert.equal(strip(testApi.widgetIcon("stalled")), "⟳");
-      assert.equal(strip(testApi.widgetIcon("waiting")), "○");
-      assert.equal(strip(testApi.widgetIcon("starting")), "○");
+      assert.equal(strip(testApi.widgetIcon("active", 0)), "⠋");
+      assert.equal(strip(testApi.widgetIcon("active", 1)), "⠙");
+      assert.equal(strip(testApi.widgetIcon("running", 2)), "⠹");
+      assert.equal(strip(testApi.widgetIcon("stalled", 0)), "⟳");
+      assert.equal(strip(testApi.widgetIcon("starting", 0)), "◐");
+      assert.equal(strip(testApi.widgetIcon("starting", 1)), "◓");
+      assert.equal(strip(testApi.widgetIcon("waiting", 0)), "○");
     });
+  });
+});
+
+describe("widget spinner rollover", () => {
+  const testApi = (subagentsModule as any).__test__;
+  const strip = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, "");
+
+  it("uses a rollover that is a common multiple of both frame counts", () => {
+    assert.equal(testApi.SPINNER_FRAMES, 20);
+    assert.equal(testApi.SPINNER_FRAMES % testApi.ACTIVE_SPINNER.length, 0);
+    assert.equal(testApi.SPINNER_FRAMES % testApi.STARTING_SPINNER.length, 0);
+  });
+
+  it("cycles the 10- and 4-frame spinners without a stutter across the wrap", () => {
+    const { SPINNER_FRAMES, ACTIVE_SPINNER, STARTING_SPINNER, widgetIcon } = testApi;
+
+    // Walk the counter past two wraps: each frame is one step on from the
+    // previous one, and both spinners follow `frame % length` throughout.
+    let frame = 0;
+    for (let step = 0; step < SPINNER_FRAMES * 2 + 3; step++) {
+      assert.equal(strip(widgetIcon("active", frame)), ACTIVE_SPINNER[frame % ACTIVE_SPINNER.length]);
+      assert.equal(strip(widgetIcon("starting", frame)), STARTING_SPINNER[frame % STARTING_SPINNER.length]);
+      frame = (frame + 1) % SPINNER_FRAMES;
+    }
+
+    // The old `% 10` rollover cut the 4-frame starting spinner off mid-cycle:
+    // frame 9 showed ◓ (index 1), so a smooth next frame would be ◑ (index 2),
+    // but wrapping to frame 0 restarted it at ◐ (index 0) — a visible stutter.
+    assert.equal((10 - 1) % STARTING_SPINNER.length, 1);
+    assert.equal(10 % STARTING_SPINNER.length, 2);
+    assert.equal(0 % STARTING_SPINNER.length, 0);
+    // Rolling over at 20 instead lands on a fresh cycle for both spinners.
+    assert.equal((SPINNER_FRAMES - 1) % STARTING_SPINNER.length, 3);
+    assert.equal(SPINNER_FRAMES % STARTING_SPINNER.length, 0);
+    assert.equal(SPINNER_FRAMES % ACTIVE_SPINNER.length, 0);
+  });
+
+  it("drives the widget frame counter with that shared rollover (regression: was % 10)", () => {
+    const source = readFileSync(
+      fileURLToPath(new URL("../pi-extension/subagents/index.ts", import.meta.url)),
+      "utf8",
+    );
+    assert.match(source, /widgetFrame = \(widgetFrame \+ 1\) % SPINNER_FRAMES;/);
+    assert.doesNotMatch(source, /widgetFrame = \(widgetFrame \+ 1\) % ACTIVE_SPINNER\.length;/);
   });
 });
 

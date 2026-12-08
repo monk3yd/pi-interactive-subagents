@@ -566,6 +566,25 @@ export function getFocusedSurface(fromSurface?: string): string | null {
 }
 
 /**
+ * Focus a pane in Herdr. Tries `agent focus` first (works across tabs),
+ * falling back to `tab focus` when Herdr hasn't registered an agent in the
+ * pane yet.
+ */
+export function focusSurface(surface: string): void {
+  requireMux();
+  if (isHerdrDesktopAvailable()) {
+    throw new Error("Focusing a terminal is not supported in the Herdr desktop app.");
+  }
+  try {
+    herdrJson(["agent", "focus", surface]);
+  } catch (agentError) {
+    const tab = getSurfaceTab(surface);
+    if (!tab) throw agentError;
+    herdrJson(["tab", "focus", tab]);
+  }
+}
+
+/**
  * Send a command string to a pane and execute it.
  * `pane run` writes the text literally and submits it with Enter as one
  * ordered write, so special characters are never interpreted as keys.
