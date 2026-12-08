@@ -26,6 +26,7 @@
 import { execFile, execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { promisify } from "node:util";
+import { isGoneError, type SurfaceState } from "./herdr.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -299,17 +300,58 @@ export function exitStateOf(
   return { finished: true, exitCode: typeof record.exit_code === "number" ? record.exit_code : 1 };
 }
 
+/**
+ * Synchronous variant of {@link desktopExitState}, for liveness probes that
+ * must answer before a tool call continues. Throws on command/transport errors;
+ * callers that only need a yes/no should use `desktopSurfaceState` for those.
+ */
+export function desktopExitStateSync(
+  terminal: string,
+): { finished: false } | { finished: true; exitCode: number } {
+  return exitStateOf(hcJson(["get", terminal]));
+}
+
+/**
+ * Whether a subagent's terminal still exists, from herdr-core's own record.
+ * `hc get` exits non-zero with `no terminal "<name>"` once the app has closed
+ * a finished terminal's pane; anything else (core restarting, socket gone) is
+ * `"unknown"` so a blip never reads as a closed pane.
+ */
+export function desktopSurfaceState(terminal: string): SurfaceState {
+  try {
+    hcJson(["get", terminal]);
+    return "alive";
+  } catch (error) {
+    return isGoneError(error) ? "gone" : "unknown";
+  }
+}
+
+/**
+ * A `kill`/`rm` against a terminal that has already finished or vanished.
+ * herdr-core reports these as ordinary command failures, but they are the
+ * expected result of cleaning up a subagent whose pane the person closed or
+ * whose script had already exited.
+ */
+const ALREADY_DEAD_ERROR = /already (?:exited|finished|stopped|dead)|not running|no such process/i;
+
 /** End a subagent's terminal; the app closes its pane with it. */
-export function closeDesktopSurface(terminal: string): void {
+export function closeDesktopSurface(
+  terminal: string,
+  run: (args: string[]) => string = hc,
+): void {
   if (pending.delete(terminal)) return;
   try {
-    hc(["kill", terminal]);
-  } catch {
-    // Already finished on its own.
+    run(["kill", terminal]);
+  } catch (error) {
+    // A finished terminal is already dead (kill has nothing left to signal),
+    // and a closed pane may have removed it outright. Anything else — a dead
+    // socket, a timeout — is a real failure and must not look like success.
+    if (!isGoneError(error) && !ALREADY_DEAD_ERROR.test(errorMessage(error))) throw error;
   }
   try {
-    hc(["rm", terminal]);
-  } catch {
+    run(["rm", terminal]);
+  } catch (error) {
     // Already removed; the core keeps finished terminals harmlessly otherwise.
+    if (!isGoneError(error)) throw error;
   }
 }

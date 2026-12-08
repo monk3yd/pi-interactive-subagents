@@ -57,8 +57,10 @@ import {
 } from "../pi-extension/subagents/subagent-done.ts";
 import subagentDoneExtension from "../pi-extension/subagents/subagent-done.ts";
 import safeBashExtension from "../pi-extension/subagents/tools/safe-bash.ts";
-import { __pollForExitTest__, __layoutTest__ } from "../pi-extension/subagents/herdr.ts";
+import { pollForExit, __pollForExitTest__, __layoutTest__ } from "../pi-extension/subagents/herdr.ts";
 import {
+  closeDesktopSurface,
+  desktopExitStateSync,
   exitStateOf,
   freshTabId,
   isHerdrDesktopEnv,
@@ -1852,6 +1854,63 @@ describe("subagent-done.ts", () => {
         rmSync(dir, { recursive: true, force: true });
       }
     });
+
+    it("writes a .done sidecar (and no .exit) on a clean auto-exit", () => {
+      const dir = createTestDir();
+      const sessionFile = join(dir, "s.jsonl");
+      const { emit, restore } = setupCapturingExtension(sessionFile);
+      try {
+        emit("agent_start");
+        let shutdown = false;
+        emit(
+          "agent_end",
+          { messages: [{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "done" }] }] },
+          { shutdown() { shutdown = true; } },
+        );
+
+        assert.equal(shutdown, true);
+        const doneFile = `${sessionFile}.done`;
+        assert.equal(existsSync(doneFile), true, "clean exit must leave a durable .done sidecar");
+        const payload = JSON.parse(readFileSync(doneFile, "utf-8"));
+        assert.equal(payload.type, "done");
+        assert.equal(payload.exitCode, 0);
+        assert.equal(typeof payload.timestamp, "number");
+        assert.equal(existsSync(`${sessionFile}.exit`), false, "a clean exit must not write .exit");
+      } finally {
+        restore();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("writes an .exit sidecar (and no .done) when the turn ended with an error", () => {
+      const dir = createTestDir();
+      const sessionFile = join(dir, "s.jsonl");
+      const { emit, restore } = setupCapturingExtension(sessionFile);
+      try {
+        emit("agent_start");
+        let shutdown = false;
+        emit(
+          "agent_end",
+          {
+            messages: [
+              { role: "assistant", stopReason: "error", errorMessage: "Anthropic 529 Overloaded" },
+            ],
+          },
+          { shutdown() { shutdown = true; } },
+        );
+
+        assert.equal(shutdown, true);
+        const exitFile = `${sessionFile}.exit`;
+        assert.equal(existsSync(exitFile), true, "an errored exit must leave an .exit sidecar");
+        const payload = JSON.parse(readFileSync(exitFile, "utf-8"));
+        assert.equal(payload.type, "error");
+        assert.equal(payload.errorMessage, "Anthropic 529 Overloaded");
+        assert.equal(existsSync(`${sessionFile}.done`), false, "an errored exit must not write .done");
+      } finally {
+        restore();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
   });
 });
 
@@ -1901,6 +1960,296 @@ describe("herdr.ts interpretExitSidecar", () => {
     assert.deepEqual(interpretExitSidecar(null), { reason: "done", exitCode: 0 });
   });
 });
+describe("herdr surface liveness", () => {
+  const { isGoneError } = __pollForExitTest__;
+
+  it("recognises herdr's missing-pane error", () => {
+    // `herdr pane get <gone>` exits 1 with this JSON on stderr, which the CLI
+    // layer flattens to `<code>: <message>`.
+    assert.equal(
+      isGoneError(new Error("herdr pane get failed: pane_not_found: pane w1:p12 not found")),
+      true,
+    );
+    assert.equal(isGoneError(new Error("pane_not_found: pane not found")), true);
+  });
+
+  it("recognises herdr-core's missing-terminal error from hc", () => {
+    // `hc get <gone> --json` exits 3 with {"error":{"kind":"not_found",
+    // "message":"no terminal \"scout\""}}; and a core-side terminal_not_found
+    // code reads the same way.
+    assert.equal(isGoneError(new Error('hc get failed: no terminal "scout"')), true);
+    assert.equal(isGoneError(new Error("terminal_not_found: terminal is gone")), true);
+  });
+
+  it("never mistakes a transport blip for a closed pane", () => {
+    // These mean "can't tell", so pollForExit must keep waiting instead of
+    // reporting the child as closed.
+    const transient = [
+      "herdr pane read failed: spawnSync herdr ENOENT",
+      "herdr pane get  failed: connect ENOENT /run/user/1000/herdr.sock",
+      "herdr pane read failed: connect EACCES /run/user/1000/herdr.sock",
+      "herdr pane read failed: ETIMEDOUT",
+      "hc get failed: spawnSync hc ENOENT",
+      "timed out waiting for agent startup",
+      "",
+    ];
+    for (const message of transient) {
+      assert.equal(isGoneError(new Error(message)), false, `expected not-gone: ${message}`);
+    }
+    assert.equal(isGoneError(undefined), false);
+  });
+});
+
+describe("pollForExit closed-surface detection", () => {
+  function poll(options: Record<string, any>) {
+    return pollForExit("w1:p12", new AbortController().signal, { interval: 1, ...options });
+  }
+
+  it("reports a closed surface after two consecutive gone probes", async () => {
+    let probes = 0;
+    const result = await poll({
+      read: async () => {
+        throw new Error("herdr pane read failed: pane_not_found: pane w1:p12 not found");
+      },
+      probe: async () => {
+        probes += 1;
+        return "gone";
+      },
+    });
+
+    assert.deepEqual(result, { reason: "closed", exitCode: 1 });
+    assert.equal(probes, 2, "one probe per failed tick, two ticks to be sure");
+  });
+
+  it("resets the gone counter after a transient gone probe", async () => {
+    let reads = 0;
+    let probes = 0;
+    const result = await poll({
+      read: async () => {
+        reads += 1;
+        if (reads === 1 || reads === 3) {
+          throw new Error("herdr pane read failed: pane_not_found: pane w1:p12 not found");
+        }
+        if (reads === 2) return "still working";
+        return "__SUBAGENT_DONE_0__";
+      },
+      probe: async () => {
+        probes += 1;
+        return "gone";
+      },
+    });
+
+    assert.deepEqual(result, { reason: "sentinel", exitCode: 0 });
+    assert.equal(probes, 2, "the successful second read reset the gone counter");
+  });
+
+  it("keeps polling while the probe can't tell (transport errors)", async () => {
+    let probes = 0;
+    const result = await poll({
+      read: async () => {
+        throw new Error("herdr pane read failed: connect ENOENT /run/user/1000/herdr.sock");
+      },
+      probe: async () => {
+        probes += 1;
+        return probes <= 3 ? "unknown" : "gone";
+      },
+    });
+
+    assert.deepEqual(result, { reason: "closed", exitCode: 1 });
+    assert.equal(probes, 5, "three unknown ticks did not count towards the two gone ticks");
+  });
+
+  it("treats a probe that itself throws as unknown", async () => {
+    let probes = 0;
+    const result = await poll({
+      read: async () => {
+        throw new Error("herdr pane read failed: connect ENOENT /run/user/1000/herdr.sock");
+      },
+      probe: async () => {
+        probes += 1;
+        if (probes <= 2) throw new Error("socket closed");
+        return "gone";
+      },
+    });
+
+    assert.deepEqual(result, { reason: "closed", exitCode: 1 });
+    assert.equal(probes, 4, "the two throwing probes did not end the loop or count as gone");
+  });
+
+  it("still prefers the .exit sidecar when the read throws", async () => {
+    const dir = createTestDir();
+    try {
+      const sessionFile = join(dir, "child.jsonl");
+      writeFileSync(sessionFile, "", "utf8");
+      let probes = 0;
+
+      const result = await poll({
+        sessionFile,
+        read: async () => {
+          // Written only once the read fails, so the top-of-loop fast path
+          // cannot see it: the catch branch has to check for the sidecar.
+          writeFileSync(
+            `${sessionFile}.exit`,
+            JSON.stringify({ type: "error", errorMessage: "provider overloaded" }),
+            "utf8",
+          );
+          throw new Error("herdr pane read failed: pane_not_found: pane w1:p12 not found");
+        },
+        probe: async () => {
+          probes += 1;
+          return "gone";
+        },
+      });
+
+      assert.deepEqual(result, {
+        reason: "error",
+        exitCode: 1,
+        errorMessage: "provider overloaded",
+      });
+      assert.equal(probes, 0, "the sidecar wins without probing the pane");
+      assert.equal(existsSync(`${sessionFile}.exit`), false, "the sidecar was consumed");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("adds no probe call on the happy path", async () => {
+    let probes = 0;
+    const result = await poll({
+      read: async () => "__SUBAGENT_DONE_0__",
+      probe: async () => {
+        probes += 1;
+        return "gone";
+      },
+    });
+
+    assert.deepEqual(result, { reason: "sentinel", exitCode: 0 });
+    assert.equal(probes, 0);
+  });
+
+  it("reads 200 lines so a sentinel above 40 lines of direnv output is still found", async () => {
+    // Regression: nested runs print direnv unpause/pause noise after pi exits,
+    // pushing the sentinel out of the old 5-line window.
+    let requestedLines = 0;
+    const screen = [
+      "__SUBAGENT_DONE_0__",
+      ...Array.from({ length: 40 }, (_, i) => `direnv: export +VAR_${i}`),
+    ].join("\n");
+
+    const result = await poll({
+      read: async (_surface: string, lines: number) => {
+        requestedLines = lines;
+        return screen;
+      },
+      probe: async () => "alive",
+    });
+
+    assert.equal(requestedLines, 200, "sentinel detection must scan a large window");
+    assert.deepEqual(result, { reason: "sentinel", exitCode: 0 });
+  });
+
+  it("resolves a .done sidecar with no sentinel on screen and removes it", async () => {
+    const dir = createTestDir();
+    try {
+      const sessionFile = join(dir, "child.jsonl");
+      writeFileSync(sessionFile, "", "utf8");
+      const doneFile = `${sessionFile}.done`;
+      writeFileSync(doneFile, JSON.stringify({ type: "done", exitCode: 0 }), "utf8");
+
+      const result = await poll({
+        sessionFile,
+        read: async () => "the pane still shows the child's last output",
+        probe: async () => "alive",
+      });
+
+      assert.deepEqual(result, { reason: "done", exitCode: 0 });
+      assert.equal(existsSync(doneFile), false, "the .done sidecar must be consumed");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("resolves .done in the catch path when the screen read throws", async () => {
+    const dir = createTestDir();
+    try {
+      const sessionFile = join(dir, "child.jsonl");
+      writeFileSync(sessionFile, "", "utf8");
+      const doneFile = `${sessionFile}.done`;
+      let probes = 0;
+
+      const result = await poll({
+        sessionFile,
+        read: async () => {
+          // Appears only after the read fails, so the top-of-loop fast path
+          // cannot consume it: the catch branch must check for .done too.
+          writeFileSync(doneFile, "", "utf8");
+          throw new Error("herdr pane read failed: pane_not_found: pane w1:p12 not found");
+        },
+        probe: async () => {
+          probes += 1;
+          return "gone";
+        },
+      });
+
+      assert.deepEqual(result, { reason: "done", exitCode: 0 });
+      assert.equal(existsSync(doneFile), false, "the .done sidecar must be consumed in the catch path");
+      assert.equal(probes, 0, "a present .done sidecar wins over the liveness probe");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("closeDesktopSurface", () => {
+  function close(run: (args: string[]) => string) {
+    closeDesktopSurface("close-test", run);
+  }
+
+  it("ignores a gone terminal on both kill and rm", () => {
+    const calls: string[] = [];
+    close((args) => {
+      calls.push(args.join(" "));
+      throw new Error(`hc ${args[0]} failed: no terminal "close-test"`);
+    });
+
+    assert.deepEqual(calls, ["kill close-test", "rm close-test"]);
+  });
+
+  it("ignores a kill against an already exited terminal", () => {
+    const calls: string[] = [];
+    close((args) => {
+      calls.push(args.join(" "));
+      if (args[0] === "kill") throw new Error("hc kill failed: terminal is not running");
+      return "";
+    });
+
+    assert.deepEqual(calls, ["kill close-test", "rm close-test"]);
+  });
+
+  it("rethrows a real transport error from kill", () => {
+    assert.throws(
+      () =>
+        close(() => {
+          throw new Error("hc kill failed: connect ECONNREFUSED /run/user/1000/hc.sock");
+        }),
+      /ECONNREFUSED/,
+    );
+  });
+
+  it("rethrows a real transport error from rm", () => {
+    assert.throws(
+      () =>
+        close((args) => {
+          if (args[0] === "rm") {
+            throw new Error("hc rm failed: connect ECONNREFUSED /run/user/1000/hc.sock");
+          }
+          return "";
+        }),
+      /ECONNREFUSED/,
+    );
+  });
+});
+
 describe("commands", () => {
   it("does not register the removed /subagent alias", () => {
     const { api, registeredCommands } = createMockExtensionApi();
@@ -2179,6 +2528,27 @@ describe("interactive /subagents resume", () => {
     }
   });
 
+  it("clears stale .done/.exit sidecars before relaunching a resumed session", async () => {
+    const fixture = makeResumeFixture();
+    try {
+      writeFileSync(`${fixture.sessionFile}.done`, JSON.stringify({ type: "done" }), "utf8");
+      writeFileSync(`${fixture.sessionFile}.exit`, JSON.stringify({ type: "error" }), "utf8");
+
+      const outcome = await testApi.resumeSubagentInteractive("worker", fixture.ctx, fixture.options);
+
+      assert.equal(outcome.status, "resumed");
+      assert.equal(
+        existsSync(`${fixture.sessionFile}.done`),
+        false,
+        "a stale .done from the previous run must not complete the fresh run instantly",
+      );
+      assert.equal(existsSync(`${fixture.sessionFile}.exit`), false, "a stale .exit must be removed too");
+      assert.equal(fixture.commands.length, 1);
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
   it("reports a resume error without touching runningSubagents for unknown names", async () => {
     const fixture = makeResumeFixture();
     try {
@@ -2190,6 +2560,559 @@ describe("interactive /subagents resume", () => {
     } finally {
       fixture.cleanup();
     }
+  });
+});
+
+describe("watchSubagent when the pane is closed by hand", () => {
+  const testApi = (subagentsModule as any).__test__;
+
+  function makeRunning(overrides: Record<string, any> = {}) {
+    return {
+      id: "run-closed-1",
+      name: "Worker",
+      task: "map the api",
+      agent: "worker",
+      surface: "w1:p12",
+      startTime: Date.now() - 5000,
+      sessionFile: "/tmp/does-not-exist-closed.jsonl",
+      statusState: createStatusState({ source: "pi", startTimeMs: Date.now() - 5000 }),
+      interactive: false,
+      ...overrides,
+    };
+  }
+
+  /**
+   * Install a UI context so updateWidget() really runs: it otherwise returns
+   * early without a ctx and the "widget refreshed" half of the cleanup would
+   * be untestable. Returns the widgets it was handed and a shutdown hook that
+   * stops the refresh timers again.
+   */
+  function installWidgetContext() {
+    const widgets: Array<[string, unknown]> = [];
+    const handlers = new Map<string, (event: any, ctx: any) => void>();
+    const api = {
+      on(event: string, handler: (event: any, ctx: any) => void) {
+        handlers.set(event, handler);
+      },
+      registerTool() {},
+      registerCommand() {},
+      registerMessageRenderer() {},
+      registerShortcut() {},
+      sendUserMessage() {},
+      sendMessage() {},
+      getAllTools() {
+        return [];
+      },
+    } as any;
+    (subagentsModule as any).default(api);
+
+    const ctx = { hasUI: true, ui: { setWidget: (key: string, widget: unknown) => widgets.push([key, widget]) } };
+    handlers.get("session_start")?.({}, ctx);
+
+    return {
+      widgets,
+      shutdown() {
+        handlers.get("session_shutdown")?.({}, ctx);
+        // Leave the module without a UI context for the tests that follow.
+        handlers.get("session_start")?.({}, { hasUI: false });
+      },
+    };
+  }
+
+  it("drops the child, skips closeSurface and reports surface-closed", async () => {
+    const ui = installWidgetContext();
+    const closed: string[] = [];
+    const running = makeRunning();
+    try {
+      testApi.runningSubagents.set(running.id, running);
+
+      const result = await testApi.watchSubagent(running, new AbortController().signal, {
+        poll: async () => ({ reason: "closed", exitCode: 1 }),
+        close: (surface: string) => {
+          closed.push(surface);
+        },
+      });
+
+      assert.equal(testApi.runningSubagents.has(running.id), false, "expected the child to be dropped");
+      assert.deepEqual(closed, [], "the pane is already gone, so closing it again is skipped");
+      assert.equal(result.error, "surface-closed");
+      assert.equal(result.exitCode, 1);
+      assert.equal(result.summary, "Sub-agent's pane was closed before it reported a result.");
+      assert.equal(result.name, "Worker");
+      assert.equal(
+        ui.widgets.at(-1)?.[0],
+        "subagent-status",
+        "expected the widget to be refreshed once the child was dropped",
+      );
+      assert.equal(ui.widgets.at(-1)?.[1], undefined, "expected an empty widget with no children left");
+    } finally {
+      ui.shutdown();
+    }
+  });
+
+  it("still reports the child's last assistant message when the session has one", async () => {
+    const dir = createTestDir();
+    const ui = installWidgetContext();
+    const running = makeRunning();
+    try {
+      running.sessionFile = createSessionFile(dir, [SESSION_HEADER, USER_MSG, ASSISTANT_MSG]);
+      testApi.runningSubagents.set(running.id, running);
+
+      const result = await testApi.watchSubagent(running, new AbortController().signal, {
+        poll: async () => ({ reason: "closed", exitCode: 1 }),
+        close: () => assert.fail("closeSurface must not run for a closed surface"),
+      });
+
+      assert.equal(result.error, "surface-closed");
+      assert.equal(result.summary, "Here is my plan...");
+    } finally {
+      ui.shutdown();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("drops a nested child whose sentinel scrolled out of the old 5-line window", async () => {
+    const ui = installWidgetContext();
+    const running = makeRunning({ id: "run-nested-sentinel" });
+    const closed: string[] = [];
+    const screen = [
+      "__SUBAGENT_DONE_0__",
+      ...Array.from({ length: 40 }, (_, i) => `direnv: export +NESTED_${i}`),
+    ].join("\n");
+    try {
+      testApi.runningSubagents.set(running.id, running);
+
+      const result = await testApi.watchSubagent(running, new AbortController().signal, {
+        poll: (surface: string, signal: AbortSignal, options: Parameters<typeof pollForExit>[2]) =>
+          pollForExit(surface, signal, {
+            ...options,
+            read: async () => screen,
+            probe: async () => "alive" as const,
+          }),
+        close: (surface: string) => {
+          closed.push(surface);
+        },
+      });
+
+      assert.equal(result.exitCode, 0);
+      assert.equal(testApi.runningSubagents.has(running.id), false, "expected the nested child to be dropped");
+      assert.deepEqual(closed, ["w1:p12"]);
+    } finally {
+      ui.shutdown();
+    }
+  });
+
+  it("drops a nested child that left only a .done sidecar", async () => {
+    const dir = createTestDir();
+    const ui = installWidgetContext();
+    const sessionFile = join(dir, "nested.jsonl");
+    writeFileSync(sessionFile, "", "utf8");
+    writeFileSync(`${sessionFile}.done`, JSON.stringify({ type: "done", exitCode: 0 }), "utf8");
+    const running = makeRunning({ id: "run-nested-done", sessionFile });
+    try {
+      testApi.runningSubagents.set(running.id, running);
+
+      const result = await testApi.watchSubagent(running, new AbortController().signal, {
+        poll: (surface: string, signal: AbortSignal, options: Parameters<typeof pollForExit>[2]) =>
+          pollForExit(surface, signal, {
+            ...options,
+            read: async () => "child output with no visible sentinel",
+            probe: async () => "alive" as const,
+          }),
+        close: () => {},
+      });
+
+      assert.equal(result.exitCode, 0);
+      assert.equal(testApi.runningSubagents.has(running.id), false, "expected the nested child to be dropped");
+      assert.equal(existsSync(`${sessionFile}.done`), false, "the .done sidecar must be consumed");
+    } finally {
+      ui.shutdown();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("cancels an in-flight watcher after eviction without closing its replacement", async () => {
+    const dir = createTestDir();
+    const ui = installWidgetContext();
+    const closed: string[] = [];
+    const controller = new AbortController();
+    // Same surface and sessionFile as the replacement: if the old watcher
+    // closes or consumes sidecars after eviction it would kill the new child.
+    const surface = "w1:p12";
+    const sessionFile = join(dir, "shared.jsonl");
+    writeFileSync(sessionFile, "", "utf8");
+    const oldRunning = makeRunning({ id: "run-raced-old", surface, sessionFile }) as any;
+    oldRunning.abortController = controller;
+    let resolveRead!: (screen: string) => void;
+    let signalReadStarted!: () => void;
+    const readStarted = new Promise<void>((resolve) => {
+      signalReadStarted = resolve;
+    });
+
+    try {
+      testApi.runningSubagents.set(oldRunning.id, oldRunning);
+      const watcher = testApi.watchSubagent(oldRunning, controller.signal, {
+        poll: (target: string, signal: AbortSignal, options: Parameters<typeof pollForExit>[2]) =>
+          pollForExit(target, signal, {
+            ...options,
+            read: () =>
+              new Promise<string>((resolve) => {
+                resolveRead = resolve;
+                signalReadStarted();
+              }),
+            probe: async () => "alive" as const,
+          }),
+        close: (target: string) => {
+          closed.push(target);
+        },
+      });
+
+      await readStarted;
+
+      // Evict while pollForExit() is still awaiting the old screen read, then
+      // let a replacement take the same surface name and session file.
+      testApi.evictDeadRunningSubagent(oldRunning);
+      const replacement = makeRunning({ id: "run-raced-new", surface, sessionFile });
+      testApi.runningSubagents.set(replacement.id, replacement);
+
+      const doneFile = `${sessionFile}.done`;
+      const exitFile = `${sessionFile}.exit`;
+      writeFileSync(doneFile, JSON.stringify({ type: "done" }), "utf8");
+      writeFileSync(exitFile, JSON.stringify({ type: "error", errorMessage: "replacement" }), "utf8");
+
+      resolveRead("__SUBAGENT_DONE_0__");
+      const result = await watcher;
+
+      assert.equal(result.error, "cancelled", "the stale sentinel must not be reported as a result");
+      assert.equal(testApi.runningSubagents.has(oldRunning.id), false);
+      assert.equal(testApi.runningSubagents.get(replacement.id), replacement, "the replacement must survive");
+      assert.deepEqual(closed, [], "the old watcher must not close the replacement's surface");
+      assert.equal(existsSync(doneFile), true, "the replacement's .done sidecar must survive");
+      assert.equal(existsSync(exitFile), true, "the replacement's .exit sidecar must survive");
+    } finally {
+      ui.shutdown();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not consume replacement sidecars when eviction races a rejected read", async () => {
+    const dir = createTestDir();
+    const ui = installWidgetContext();
+    const controller = new AbortController();
+    const surface = "w1:p12";
+    const sessionFile = join(dir, "shared-reject.jsonl");
+    writeFileSync(sessionFile, "", "utf8");
+    const oldRunning = makeRunning({ id: "run-raced-reject", surface, sessionFile }) as any;
+    oldRunning.abortController = controller;
+    let rejectRead!: (error: Error) => void;
+    let signalReadStarted!: () => void;
+    const readStarted = new Promise<void>((resolve) => {
+      signalReadStarted = resolve;
+    });
+
+    try {
+      testApi.runningSubagents.set(oldRunning.id, oldRunning);
+      const watcher = testApi.watchSubagent(oldRunning, controller.signal, {
+        poll: (target: string, signal: AbortSignal, options: Parameters<typeof pollForExit>[2]) =>
+          pollForExit(target, signal, {
+            ...options,
+            read: () =>
+              new Promise<string>((_resolve, reject) => {
+                rejectRead = reject;
+                signalReadStarted();
+              }),
+            probe: async () => "alive" as const,
+          }),
+        close: () => {},
+      });
+
+      await readStarted;
+      testApi.evictDeadRunningSubagent(oldRunning);
+      testApi.runningSubagents.set("run-raced-reject-new", makeRunning({
+        id: "run-raced-reject-new",
+        surface,
+        sessionFile,
+      }));
+
+      const doneFile = `${sessionFile}.done`;
+      const exitFile = `${sessionFile}.exit`;
+      writeFileSync(doneFile, JSON.stringify({ type: "done" }), "utf8");
+      writeFileSync(exitFile, JSON.stringify({ type: "error", errorMessage: "replacement" }), "utf8");
+
+      rejectRead(new Error("old pane read failed"));
+      const result = await watcher;
+
+      assert.equal(result.error, "cancelled");
+      assert.equal(existsSync(doneFile), true, "the replacement's .done sidecar must survive");
+      assert.equal(existsSync(exitFile), true, "the replacement's .exit sidecar must survive");
+    } finally {
+      ui.shutdown();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("stops the widget timer for an interactively resumed child too", async () => {
+    const ui = installWidgetContext();
+    const running = makeRunning({ id: "run-closed-2", interactive: true });
+    try {
+      testApi.registerRunningSubagent(running);
+      const timer = (globalThis as any)[Symbol.for("pi-subagents/widget-interval")];
+      assert.ok(timer, "expected the widget refresh loop to be running");
+
+      await testApi.watchInteractiveResume(running, {
+        poll: async () => ({ reason: "closed", exitCode: 1 }),
+        close: () => assert.fail("closeSurface must not run for a closed surface"),
+      });
+
+      assert.equal(testApi.runningSubagents.size, 0, "expected the resumed child to be dropped");
+      assert.equal(
+        (globalThis as any)[Symbol.for("pi-subagents/widget-interval")],
+        null,
+        "expected the widget refresh loop to stop with no children left",
+      );
+    } finally {
+      ui.shutdown();
+    }
+  });
+});
+
+describe("subagent_message skips a dead running entry", () => {
+  const testApi = (subagentsModule as any).__test__;
+
+  const resumeLoadout: SubagentLoadout = {
+    agent: "worker",
+    toolAllowlist: "read,write,edit,safe_bash",
+    model: "openrouter/z-ai/glm-5.2",
+    thinking: "medium",
+    systemPromptMode: "append",
+    identity: "You are a worker agent.",
+    spawnable: ["scout"],
+    autoExit: true,
+    cwd: "/work/dir",
+    agentDir: "/home/u/.pi/agent",
+  };
+
+  const PARENT_SESSION_ID = "sess-parent-dead";
+
+  /** A fake herdr CLI: live enough to launch, but pane get reports a bare shell. */
+  function installFakeHerdr(dir: string) {
+    const bin = join(dir, "fake-herdr");
+    const log = join(dir, "herdr.log");
+    writeFileSync(
+      bin,
+      [
+        "#!/bin/sh",
+        'printf \'%s\\n\' "$*" >> "$FAKE_HERDR_LOG"',
+        'case "$1 $2" in',
+        '  "pane read") printf \'%s\\n\' \'__SUBAGENT_DONE_0__\' ;;',
+        '  "pane get") printf \'%s\\n\' \'{"result":{"pane":{"pane_id":"w1:p9"}}}\' ;;',
+        '  "tab create") printf \'%s\\n\' \'{"result":{"root_pane":{"pane_id":"w1:p9"}}}\' ;;',
+        '  *) printf \'%s\\n\' \'{}\' ;;',
+        "esac",
+        "",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+    return { bin, log };
+  }
+
+  function makeFixture(deadBy: "activity" | "probe", ageMs = 10_000) {
+    const root = createTestDir();
+    const sessionDir = join(root, "sessions");
+    const artifactDir = join(sessionDir, "artifacts", PARENT_SESSION_ID);
+    mkdirSync(artifactDir, { recursive: true });
+
+    const sessionFile = join(root, "worker.jsonl");
+    writeFileSync(sessionFile, JSON.stringify(SESSION_HEADER) + "\n", "utf8");
+    writeSubagentLoadout(sessionFile, resumeLoadout);
+    registerName(artifactDir, "worker", { sessionFile, sessionId: "sess-worker" });
+
+    const fake = installFakeHerdr(root);
+    const savedEnv = {
+      herdrEnv: process.env.HERDR_ENV,
+      herdrBin: process.env.HERDR_BIN_PATH,
+      herdrPane: process.env.HERDR_PANE_ID,
+      fakeLog: process.env.FAKE_HERDR_LOG,
+      shellDelay: process.env.PI_SUBAGENT_SHELL_READY_DELAY_MS,
+      subagentName: process.env.PI_SUBAGENT_NAME,
+    };
+    process.env.HERDR_ENV = "1";
+    process.env.HERDR_BIN_PATH = fake.bin;
+    process.env.FAKE_HERDR_LOG = fake.log;
+    process.env.PI_SUBAGENT_SHELL_READY_DELAY_MS = "0";
+    delete process.env.HERDR_PANE_ID;
+    delete process.env.PI_SUBAGENT_NAME;
+
+    let activityFile: string | undefined;
+    if (deadBy === "activity") {
+      activityFile = getSubagentActivityFile(artifactDir, "dead-1");
+      const recorder = createSubagentActivityRecorder({
+        runningChildId: "dead-1",
+        activityFile,
+      });
+      recorder.sessionStart();
+      recorder.agentStart();
+      recorder.agentEndDone();
+    }
+
+    const dead = {
+      id: "dead-1",
+      name: "worker",
+      task: "",
+      agent: "worker",
+      surface: "w1:p12",
+      startTime: Date.now() - ageMs,
+      sessionFile,
+      ...(activityFile ? { activityFile } : {}),
+      cli: "pi",
+      interactive: false,
+      statusState: createStatusState({ source: "pi", startTimeMs: Date.now() - ageMs }),
+      abortController: new AbortController(),
+    };
+    testApi.runningSubagents.set(dead.id, dead);
+
+    const mock = createMockExtensionApi();
+    (subagentsModule as any).default(mock.api);
+    const tool = mock.registeredTools.find((t: any) => t.name === "subagent_message");
+    const ctx = {
+      sessionManager: {
+        getSessionDir: () => sessionDir,
+        getSessionId: () => PARENT_SESSION_ID,
+      },
+      ui: { notify() {} },
+    };
+
+    const cleanup = async () => {
+      for (const running of Array.from(testApi.runningSubagents.values()) as any[]) {
+        running.abortController?.abort();
+      }
+      await new Promise<void>((resolve) => setTimeout(resolve, 25));
+      testApi.runningSubagents.clear();
+      testApi.stopWidgetRefresh();
+      testApi.stopStatusRefresh();
+      restoreEnvVar("HERDR_ENV", savedEnv.herdrEnv);
+      restoreEnvVar("HERDR_BIN_PATH", savedEnv.herdrBin);
+      restoreEnvVar("HERDR_PANE_ID", savedEnv.herdrPane);
+      restoreEnvVar("FAKE_HERDR_LOG", savedEnv.fakeLog);
+      restoreEnvVar("PI_SUBAGENT_SHELL_READY_DELAY_MS", savedEnv.shellDelay);
+      restoreEnvVar("PI_SUBAGENT_NAME", savedEnv.subagentName);
+      rmSync(root, { recursive: true, force: true });
+    };
+
+    return { root, artifactDir, sessionFile, fake, dead, mock, tool, ctx, cleanup };
+  }
+
+  it("evicts an entry whose activity phase is done and resumes instead of steering", async () => {
+    const fixture = makeFixture("activity");
+    try {
+      const result = await fixture.tool.execute(
+        "call-1",
+        { name: "worker", message: "continue please" },
+        undefined,
+        undefined,
+        fixture.ctx,
+      );
+
+      assert.equal(result.details?.status, "started", "expected a resume, not a steer");
+      assert.equal(testApi.runningSubagents.has("dead-1"), false, "expected the dead entry to be evicted");
+      assert.equal(fixture.dead.abortController.signal.aborted, true, "expected the orphaned watcher to be aborted");
+      assert.equal(
+        /agent prompt/.test(readFileSync(fixture.fake.log, "utf8")),
+        false,
+        "must not type into a pane whose agent has finished",
+      );
+
+      await new Promise<void>((resolve) => setTimeout(resolve, 25));
+      assert.equal(
+        fixture.mock.sentMessages.some((entry: any) => /cancelled/i.test(JSON.stringify(entry.message))),
+        false,
+        "eviction must not emit a spurious cancelled result",
+      );
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  it("evicts an entry whose pane is a bare shell (no agent) and resumes instead of steering", async () => {
+    const fixture = makeFixture("probe");
+    try {
+      const result = await fixture.tool.execute(
+        "call-2",
+        { name: "worker", message: "continue please" },
+        undefined,
+        undefined,
+        fixture.ctx,
+      );
+
+      assert.equal(result.details?.status, "started", "expected a resume, not a steer");
+      assert.equal(testApi.runningSubagents.has("dead-1"), false, "expected the dead entry to be evicted");
+      assert.equal(fixture.dead.abortController.signal.aborted, true);
+      assert.equal(
+        /agent prompt/.test(readFileSync(fixture.fake.log, "utf8")),
+        false,
+        "must not type into a dead shell",
+      );
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  it("steers a freshly started child that has no registered pane.agent yet", async () => {
+    const fixture = makeFixture("probe", 1_000);
+    try {
+      const result = await fixture.tool.execute(
+        "call-fresh",
+        { name: "worker", message: "are you there?" },
+        undefined,
+        undefined,
+        fixture.ctx,
+      );
+
+      assert.equal(result.details?.status, "steered", "startup grace must prevent eviction");
+      assert.equal(testApi.runningSubagents.has("dead-1"), true, "the fresh child must stay tracked");
+      assert.equal(fixture.dead.abortController.signal.aborted, false, "its watcher must keep running");
+      assert.match(
+        readFileSync(fixture.fake.log, "utf8"),
+        /agent prompt w1:p12 are you there\?/,
+        "the message must be typed into the still-starting pane",
+      );
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  it("treats an unknown liveness probe as alive and keeps steering", () => {
+    const running = {
+      id: "alive-1",
+      name: "worker",
+      surface: "w1:p12",
+      sessionFile: "/tmp/worker.jsonl",
+      statusState: createStatusState({ source: "pi", startTimeMs: 0 }),
+      interactive: false,
+    } as any;
+
+    let probes = 0;
+    const dead = testApi.isRunningSubagentDead(running, () => {
+      probes += 1;
+      return "unknown" as const;
+    });
+
+    assert.equal(dead, false, "a transient probe failure must never evict a healthy child");
+    assert.equal(probes, 1);
+  });
+
+  it("still evicts a no-agent pane once it is older than the startup grace", () => {
+    const running = {
+      id: "stale-1",
+      name: "worker",
+      surface: "w1:p12",
+      sessionFile: "/tmp/worker.jsonl",
+      startTime: Date.now() - 10_001,
+      statusState: createStatusState({ source: "pi", startTimeMs: 0 }),
+      interactive: false,
+    } as any;
+
+    assert.equal(testApi.isRunningSubagentDead(running, () => "no-agent" as const), true);
   });
 });
 
@@ -3325,6 +4248,39 @@ describe("herdr-desktop.ts", () => {
       { finished: true, exitCode: 1 },
       "a killed terminal has no exit code and counts as a failure",
     );
+  });
+
+  it("asks hc for a terminal with exactly one --json flag", () => {
+    const dir = createTestDir();
+    const bin = join(dir, "fake-hc");
+    const log = join(dir, "hc.log");
+    writeFileSync(
+      bin,
+      [
+        "#!/bin/sh",
+        'printf \'%s\\n\' "$*" >> "$HC_FAKE_LOG"',
+        'printf \'%s\\n\' \'{"state":"live"}\'',
+        "",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+    const savedBin = process.env.PI_SUBAGENT_HC_BIN;
+    const savedLog = process.env.HC_FAKE_LOG;
+    process.env.PI_SUBAGENT_HC_BIN = bin;
+    process.env.HC_FAKE_LOG = log;
+
+    try {
+      assert.deepEqual(desktopExitStateSync("scout"), { finished: false });
+      assert.equal(
+        readFileSync(log, "utf8").trim(),
+        "get scout --json",
+        "hc must receive --json exactly once (hcJson already appends it)",
+      );
+    } finally {
+      restoreEnvVar("PI_SUBAGENT_HC_BIN", savedBin);
+      restoreEnvVar("HC_FAKE_LOG", savedLog);
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("makes a tab id the app has not seen, so it opens a new tab", () => {

@@ -263,6 +263,20 @@ export default function (pi: ExtensionAPI) {
         }
       }
 
+      // Clean completion writes a durable .done sidecar. A nested subagent can
+      // finish long before its parent's watcher next reads the pane, and the
+      // sentinel may scroll out of the visible buffer; the sidecar never does.
+      if (!errorInfo && sessionFile) {
+        try {
+          writeFileSync(
+            `${sessionFile}.done`,
+            JSON.stringify({ type: "done", exitCode: 0, timestamp: Date.now() }),
+          );
+        } catch {
+          // Best effort — the sentinel/session-file fallback still works.
+        }
+      }
+
       recorder.agentEndDone();
       ctx.shutdown();
       return;

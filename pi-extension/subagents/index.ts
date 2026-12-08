@@ -12,6 +12,7 @@ import {
   mkdirSync,
   copyFileSync,
   unlinkSync,
+  rmSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import {
@@ -26,6 +27,8 @@ import {
   closeSurface,
   shellEscape,
   readScreen,
+  surfaceAgentState,
+  type SurfaceAgentState,
 } from "./herdr.ts";
 
 import {
@@ -663,6 +666,8 @@ interface RunningSubagent {
   agent?: string;
   surface: string;
   startTime: number;
+  /** Optional alias for startTime used by liveness probes. */
+  startedAt?: number;
   sessionFile: string;
   launchScriptFile?: string;
   activityFile?: string;
@@ -673,6 +678,8 @@ interface RunningSubagent {
     error?: string;
   };
   abortController?: AbortController;
+  /** Set when subagent_message evicts this entry; its watcher must no longer touch the pane. */
+  evicted?: boolean;
   cli?: string;
   sentinelFile?: string;
   statusState: SubagentStatusState;
@@ -1240,6 +1247,11 @@ export const __test__ = {
   resolveResultPresentation,
   resolveResumeLaunchBehavior,
   runningSubagents,
+  watchSubagent,
+  watchInteractiveResume,
+  isRunningSubagentDead,
+  evictDeadRunningSubagent,
+  clearStaleExitSidecars,
   formatElapsed,
   formatTokens,
   formatContextUsage,
@@ -1633,14 +1645,23 @@ function deliverPendingQuestion(running: RunningSubagent): void {
   );
 }
 
+/** Side effects of watching a child, injectable for tests. */
+interface WatchSubagentDeps {
+  poll?: typeof pollForExit;
+  close?: typeof closeSurface;
+}
+
 async function watchSubagent(
   running: RunningSubagent,
   signal: AbortSignal,
+  deps: WatchSubagentDeps = {},
 ): Promise<SubagentResult> {
   const { name, task, surface, startTime, sessionFile } = running;
+  const poll = deps.poll ?? pollForExit;
+  const close = deps.close ?? closeSurface;
 
   try {
-    const result = await pollForExit(surface, AbortSignal.any([signal, getModuleAbortSignal()]), {
+    const result = await poll(surface, AbortSignal.any([signal, getModuleAbortSignal()]), {
       interval: 1000,
       sessionFile,
       sentinelFile: running.sentinelFile,
@@ -1650,7 +1671,49 @@ async function watchSubagent(
       },
     });
 
+    // An eviction can race a poll that was already awaiting a readable pane.
+    // The result belongs to the old surface and must never be reported, nor
+    // may this watcher close a replacement pane that reused the surface name.
+    if (signal.aborted || running.evicted) {
+      runningSubagents.delete(running.id);
+      if (!running.evicted) {
+        try {
+          close(surface);
+        } catch {}
+      }
+      return {
+        name,
+        task,
+        summary: "Subagent cancelled.",
+        exitCode: 1,
+        elapsed: Math.floor((Date.now() - startTime) / 1000),
+        error: "cancelled",
+        sessionFile,
+      };
+    }
+
     const elapsed = Math.floor((Date.now() - startTime) / 1000);
+
+    if (result.reason === "closed") {
+      // The person closed the child's tab/pane before it reported a result.
+      // pollForExit() saw the surface disappear: there is no exit code to read
+      // and the pane is already gone, so closing it again would only throw.
+      const summary =
+        (existsSync(sessionFile) ? findLastAssistantMessage(getNewEntries(sessionFile, 0)) : null) ??
+        "Sub-agent's pane was closed before it reported a result.";
+      runningSubagents.delete(running.id);
+      updateWidget();
+      if (runningSubagents.size === 0) stopStatusRefresh();
+      return {
+        name,
+        task,
+        summary,
+        sessionFile,
+        exitCode: 1,
+        elapsed,
+        error: "surface-closed",
+      };
+    }
 
     if (running.cli === "claude") {
       // Claude Code result extraction
@@ -1682,7 +1745,7 @@ async function watchSubagent(
         try { unlinkSync(running.sentinelFile + ".transcript"); } catch {}
       }
 
-      closeSurface(surface);
+      close(surface);
       runningSubagents.delete(running.id);
 
       return { name, task, summary, exitCode: result.exitCode, elapsed, ...(sessionId ? { claudeSessionId: sessionId } : {}) };
@@ -1710,7 +1773,7 @@ async function watchSubagent(
     const stats = existsSync(sessionFile) ? summarizeSessionStats(sessionFile) : null;
     const subagentSessionId = existsSync(sessionFile) ? getSessionId(sessionFile) : null;
 
-    closeSurface(surface);
+    close(surface);
     runningSubagents.delete(running.id);
 
     return {
@@ -1725,12 +1788,16 @@ async function watchSubagent(
       ...(stats ? { stats } : {}),
     };
   } catch (err: any) {
-    try {
-      closeSurface(surface);
-    } catch {}
+    // Eviction already closed the old surface before a replacement could be
+    // launched, so closing again would race the replacement's reused name.
+    if (!running.evicted) {
+      try {
+        close(surface);
+      } catch {}
+    }
     runningSubagents.delete(running.id);
 
-    if (signal.aborted) {
+    if (signal.aborted || running.evicted) {
       return {
         name,
         task,
@@ -1789,6 +1856,75 @@ function findRunningForResume(
 }
 
 /**
+ * Remove lingering completion sidecars before relaunching a resumed session.
+ * A previous run may have written `.done` or `.exit`; consuming it would make
+ * the new watcher believe the fresh run finished immediately.
+ */
+function clearStaleExitSidecars(sessionFile: string): void {
+  for (const suffix of [".done", ".exit"]) {
+    try {
+      rmSync(`${sessionFile}${suffix}`, { force: true });
+    } catch {
+      // Best effort: a stale sidecar must not block the resume.
+    }
+  }
+}
+
+/** How long a fresh TUI pane may exist before `pane.agent` appears. */
+const STARTUP_GRACE_MS = 10_000;
+
+/**
+ * Whether a `runningSubagents` entry has actually finished, even though its
+ * watcher has not evicted it yet. This is what stops `subagent_message` from
+ * typing into a dead shell after a nested child exited cleanly (its `.done`
+ * sidecar may be written but not yet picked up by the parent's poll loop).
+ *
+ * A transient liveness-probe failure is *not* death: only an explicit
+ * gone/no-agent answer evicts, so a herdr blip never kills a healthy child.
+ */
+function isRunningSubagentDead(
+  running: RunningSubagent,
+  probe: (surface: string) => SurfaceAgentState = surfaceAgentState,
+): boolean {
+  if (running.cli !== "claude" && running.activityFile) {
+    const read = readSubagentActivityFile(running.activityFile, running.id);
+    if (read.ok && read.activity.phase === "done") return true;
+  }
+
+  const state = probe(running.surface);
+  if (state === "gone") return true;
+  if (state !== "no-agent") return false;
+  // A fresh pi process can take a few seconds to register pane.agent. Only a
+  // pane that has existed past the grace window is a genuinely dead shell.
+  const startedAt = running.startedAt ?? running.startTime ?? Date.now();
+  return Date.now() - startedAt >= STARTUP_GRACE_MS;
+}
+
+/**
+ * Drop a finished-but-still-tracked child. Aborting its watcher stops the
+ * orphaned poll loop (and lets it clean up the dead pane); the watcher's
+ * cancelled result is deliberately not delivered as a failure by callers.
+ */
+function evictDeadRunningSubagent(running: RunningSubagent): void {
+  running.evicted = true;
+  runningSubagents.delete(running.id);
+  try {
+    running.abortController?.abort();
+  } catch {
+    // Aborting is best effort; the entry is already gone.
+  }
+  // Close the old pane before subagent_message creates its replacement, so a
+  // desktop terminal name cannot be reused while the old one still exists.
+  try {
+    closeSurface(running.surface);
+  } catch {
+    // Already gone (or no mux in tests); eviction still succeeds.
+  }
+  updateWidget();
+  if (runningSubagents.size === 0) stopStatusRefresh();
+}
+
+/**
  * Watch an interactively resumed child for lifecycle cleanup only.
  *
  * Unlike a spawn or a `subagent_message` resume, the user drives this pane and
@@ -1797,10 +1933,13 @@ function findRunningForResume(
  * the pane when the child exits; without that the selector would keep offering
  * to focus a dead surface and the widget would show it as running forever.
  */
-function watchInteractiveResume(running: RunningSubagent): void {
+function watchInteractiveResume(
+  running: RunningSubagent,
+  deps: WatchSubagentDeps = {},
+): Promise<void> {
   const watcherAbort = new AbortController();
   running.abortController = watcherAbort;
-  watchSubagent(running, watcherAbort.signal)
+  return watchSubagent(running, watcherAbort.signal, deps)
     .catch(() => undefined)
     .then(() => {
       updateWidget();
@@ -2002,6 +2141,7 @@ async function resumeSubagentInteractive(
   try {
     const id = Math.random().toString(16).slice(2, 10);
     const startTime = Date.now();
+    clearStaleExitSidecars(sessionPath);
     const surface = mux.createSurface(name);
     await delay();
 
@@ -2273,6 +2413,9 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         watchSubagent(running, watcherAbort.signal)
           .then((result) => {
             updateWidget(); // reflect removal from Map immediately
+            // A dead entry evicted by subagent_message aborts its watcher; that
+            // is cleanup, not a failure to report to the parent.
+            if (result.error === "cancelled") return;
 
             const presentation = resolveResultPresentation(result, running.name);
 
@@ -2534,7 +2677,13 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         // A name that matches a currently-running subagent always steers it.
         const runningMatch = Array.from(runningSubagents.values()).find((r) => r.name === requestedName);
         if (runningMatch) {
-          return handleSubagentSteer({ name: requestedName, message: params.message });
+          if (!isRunningSubagentDead(runningMatch)) {
+            return handleSubagentSteer({ name: requestedName, message: params.message });
+          }
+          // The child's activity says done or its pane is a dead shell. Drop
+          // the stale entry and fall through to resume the session instead of
+          // typing into a pane nobody is listening to.
+          evictDeadRunningSubagent(runningMatch);
         }
 
         // ── Resume a finished session by name ──
@@ -2570,8 +2719,12 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 
         // Guard: never resume a session that is still running — two processes
         // mutating the same .jsonl corrupts it. Steer it by name instead.
-        for (const r of runningSubagents.values()) {
+        for (const r of Array.from(runningSubagents.values())) {
           if (resolve(r.sessionFile) === resolve(sessionPath)) {
+            if (isRunningSubagentDead(r)) {
+              evictDeadRunningSubagent(r);
+              continue;
+            }
             const err = `Subagent "${requestedName}" is still running as "${r.name}". Your message will steer it; resending as a steer.`;
             return handleSubagentSteer({ name: r.name, message: params.message });
           }
@@ -2597,6 +2750,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         // transcript doesn't block the UI.
         const entryCountBefore = countSessionEntryLines(sessionPath);
 
+        clearStaleExitSidecars(sessionPath);
         const surface = createSurface(name);
         await new Promise<void>((resolve) => setTimeout(resolve, getShellReadyDelayMs()));
 
@@ -2710,6 +2864,9 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         watchSubagent(running, watcherAbort.signal)
           .then((result) => {
             updateWidget();
+            // Evicting a dead entry aborts its watcher; that cancellation is
+            // internal cleanup and must not surface as a failed resume.
+            if (result.error === "cancelled") return;
 
             const allEntries = getNewEntries(sessionPath, entryCountBefore);
             const summary = findLastAssistantMessage(allEntries) ??

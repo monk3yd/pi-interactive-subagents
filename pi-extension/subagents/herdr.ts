@@ -31,6 +31,8 @@ import {
   closeDesktopSurface,
   createDesktopSurface,
   desktopExitState,
+  desktopExitStateSync,
+  desktopSurfaceState,
   isHerdrDesktopEnv,
   isPendingDesktopSurface,
   launchDesktopSurface,
@@ -720,20 +722,106 @@ export async function readScreenAsync(surface: string, lines = 50): Promise<stri
 }
 
 /**
- * Close a pane.
+ * Close a pane. Closing a pane that is already gone (the person closed it, or
+ * it exited on its own) is not an error: the subagent is finished either way.
  */
 export function closeSurface(surface: string): void {
   requireMux();
   if (isHerdrDesktopAvailable()) return closeDesktopSurface(surface);
-  herdrJson(["pane", "close", surface]);
+  try {
+    herdrJson(["pane", "close", surface]);
+  } catch (error) {
+    if (isGoneError(error)) return;
+    throw error;
+  }
   rebalanceSurfaces();
+}
+
+// ── Surface liveness ──
+
+/**
+ * Whether a surface still exists. `"unknown"` is the honest answer when the
+ * probe could not run at all (socket down, sync timeout, no herdr binary), so
+ * a transient daemon blip never reads as a closed pane.
+ */
+export type SurfaceState = "alive" | "gone" | "unknown";
+
+/**
+ * The codes and messages herdr and herdr-core use for a pane/terminal that no
+ * longer exists:
+ *   - herdr: `pane_not_found: pane w1:p12 not found`
+ *   - hc:    `no terminal "scout"`
+ * Transport, timeout, EACCES and missing-binary errors deliberately don't
+ * match; those mean the probe failed, not that the surface is gone.
+ */
+const GONE_SURFACE_ERROR = /pane_not_found|pane not found|terminal_not_found|\bno terminal\s+["']/i;
+
+/** True when `error` says the surface does not exist (rather than "can't tell"). */
+export function isGoneError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error ?? "");
+  return GONE_SURFACE_ERROR.test(message);
+}
+
+/** Ask herdr whether a surface still exists, without throwing. */
+export function surfaceState(surface: string): SurfaceState {
+  if (isHerdrDesktopAvailable()) return desktopSurfaceState(surface);
+  try {
+    herdrJson(["pane", "get", surface]);
+    return "alive";
+  } catch (error) {
+    return isGoneError(error) ? "gone" : "unknown";
+  }
+}
+
+/**
+ * Detailed liveness result. Unlike `isSurfaceAgentAlive`, this distinguishes a
+ * pane that is gone/exited from a TUI pane that still exists but has not had
+ * its agent registered yet (normal for the first seconds of a fresh launch).
+ */
+export type SurfaceAgentState = "alive" | "no-agent" | "gone" | "unknown";
+
+/** Ask herdr for the state of the agent in a surface, without throwing. */
+export function surfaceAgentState(surface: string): SurfaceAgentState {
+  if (isHerdrDesktopAvailable()) {
+    let finished: boolean | null = null;
+    try {
+      finished = desktopExitStateSync(surface).finished;
+    } catch {
+      // The surface probe below distinguishes gone from a transport blip.
+    }
+    const state = desktopSurfaceState(surface);
+    if (state === "gone" || finished === true) return "gone";
+    return state === "alive" && finished === false ? "alive" : "unknown";
+  }
+
+  try {
+    const result = herdrJson(["pane", "get", surface]);
+    if (!result?.pane) return "unknown";
+    return result.pane.agent ? "alive" : "no-agent";
+  } catch (error) {
+    return isGoneError(error) ? "gone" : "unknown";
+  }
+}
+
+/**
+ * Whether an agent is still running in a surface.
+ *
+ * `true`  — the surface exists and herdr reports a live agent in it.
+ * `false` — the surface is gone/exited, or the pane is just a bare shell
+ *           (its `agent` field disappeared when the subagent exited).
+ * `null`  — the probe could not tell (transport error, timeout, no binary).
+ *            Callers must treat this as alive/unknown, never evict on it.
+ */
+export function isSurfaceAgentAlive(surface: string): boolean | null {
+  const state = surfaceAgentState(surface);
+  return state === "alive" ? true : state === "unknown" ? null : false;
 }
 
 // ── Exit polling ──
 
 export interface PollResult {
   /** How the subagent exited */
-  reason: "done" | "sentinel" | "error";
+  reason: "done" | "sentinel" | "error" | "closed";
   /** Shell exit code (from sentinel). 0 for file-based exits. */
   exitCode: number;
   /** Error message if reason is "error" (auto-retry exhausted, provider overload, etc.) */
@@ -743,8 +831,8 @@ export interface PollResult {
 /**
  * Interpret an `.exit` sidecar payload (written by the error path in
  * subagent-done.ts). Centralized so both the fast and slow paths in
- * pollForExit decode the payload the same way. Clean completions write no
- * sidecar and are detected via the terminal sentinel instead.
+ * pollForExit decode the payload the same way. Clean completions write a
+ * `.done` sidecar instead and are handled before the sentinel fallback.
  *
  * Note: ask_question does NOT write a `.exit` sidecar — it keeps the session
  * open and signals the parent via a separate `.ask` file (see deliverPendingQuestion).
@@ -760,13 +848,13 @@ function interpretExitSidecar(data: any): PollResult {
   return { reason: "done", exitCode: 0 };
 }
 
-export const __pollForExitTest__ = { interpretExitSidecar };
+export const __pollForExitTest__ = { interpretExitSidecar, isGoneError };
 export const __layoutTest__ = { planEvenSplits, chooseSplitDirection, chooseSurfaceKind };
 
 /**
- * Poll until the subagent exits. Checks for a `.exit` sidecar file first
- * (written by the error path), falling back to the terminal sentinel for
- * clean-completion and crash detection.
+ * Poll until the subagent exits. Checks the durable sidecars first: `.exit`
+ * (error path) then `.done` (clean path). Falls back to the terminal sentinel,
+ * then to a closed-surface probe for crash detection.
  */
 export async function pollForExit(
   surface: string,
@@ -776,9 +864,19 @@ export async function pollForExit(
     sessionFile?: string;
     sentinelFile?: string;
     onTick?: (elapsed: number) => void;
+    /** Read a surface's screen. Injectable for tests. */
+    read?: (surface: string, lines: number) => Promise<string>;
+    /** Probe whether a surface still exists. Injectable for tests. */
+    probe?: (surface: string) => SurfaceState | Promise<SurfaceState>;
   },
 ): Promise<PollResult> {
   const start = Date.now();
+  const read = options.read ?? readScreenAsync;
+  const probe = options.probe ?? surfaceState;
+  // Consecutive ticks that found the surface gone. A pane the person just
+  // closed must read gone twice before we believe it, so one probe that loses
+  // a race with a still-starting pane can't kill a healthy subagent.
+  let goneTicks = 0;
 
   for (;;) {
     if (signal.aborted) {
@@ -793,6 +891,17 @@ export async function pollForExit(
           const data = JSON.parse(readFileSync(exitFile, "utf-8"));
           rmSync(exitFile, { force: true });
           return interpretExitSidecar(data);
+        }
+      } catch {}
+
+      // Durable completion sidecar: written by subagent-done.ts on a clean
+      // auto-exit. Its presence is the signal; the payload is informational
+      // only, so a malformed/empty file still counts as done.
+      const doneFile = `${options.sessionFile}.done`;
+      try {
+        if (existsSync(doneFile)) {
+          rmSync(doneFile, { force: true });
+          return { reason: "done", exitCode: 0 };
         }
       } catch {}
     }
@@ -812,19 +921,27 @@ export async function pollForExit(
     try {
       if (isHerdrDesktopAvailable()) {
         const state = await desktopExitState(surface);
+        if (signal.aborted) throw new Error("Aborted while waiting for subagent to finish");
         if (state.finished) {
-          const screen = await readScreenAsync(surface, 5).catch(() => "");
+          const screen = await read(surface, 200).catch(() => "");
+          if (signal.aborted) throw new Error("Aborted while waiting for subagent to finish");
           const match = screen.match(/__SUBAGENT_DONE_(\d+)__/);
           return { reason: "sentinel", exitCode: match ? parseInt(match[1], 10) : state.exitCode };
         }
       } else {
-        const screen = await readScreenAsync(surface, 5);
+        const screen = await read(surface, 200);
+        if (signal.aborted) throw new Error("Aborted while waiting for subagent to finish");
         const match = screen.match(/__SUBAGENT_DONE_(\d+)__/);
         if (match) {
           return { reason: "sentinel", exitCode: parseInt(match[1], 10) };
         }
       }
+      goneTicks = 0;
     } catch {
+      // A post-read abort lands here. Never touch sidecars belonging to a
+      // replacement run that may now share this sessionFile.
+      if (signal.aborted) throw new Error("Aborted while waiting for subagent to finish");
+
       // Surface may have been destroyed — check if .exit file appeared in the meantime
       if (options.sessionFile) {
         try {
@@ -835,6 +952,28 @@ export async function pollForExit(
             return interpretExitSidecar(data);
           }
         } catch {}
+
+        const doneFile = `${options.sessionFile}.done`;
+        try {
+          if (existsSync(doneFile)) {
+            rmSync(doneFile, { force: true });
+            return { reason: "done", exitCode: 0 };
+          }
+        } catch {}
+      }
+
+      // No sidecar: ask herdr whether the pane still exists. The read can also
+      // fail on a transport blip, which must not be mistaken for a closed tab.
+      let state: SurfaceState = "unknown";
+      try {
+        state = await probe(surface);
+      } catch {}
+      if (signal.aborted) throw new Error("Aborted while waiting for subagent to finish");
+      if (state === "gone") {
+        goneTicks += 1;
+        if (goneTicks >= 2) return { reason: "closed", exitCode: 1 };
+      } else {
+        goneTicks = 0;
       }
     }
 
