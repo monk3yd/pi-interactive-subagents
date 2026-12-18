@@ -4,9 +4,21 @@ Async subagents for [pi](https://github.com/badlogic/pi-mono), running in [Herdr
 
 **Herdr-only fork.** See [Acknowledgements](#acknowledgements) for the upstream project, which supports tmux, cmux, zellij, and WezTerm.
 
+## Dependencies
+
+- **[Pi](https://pi.dev)** (`pi` CLI on `PATH`)
+- **Node.js `>= 20`**
+- **[Herdr](https://herdr.dev)** — **required** (this fork only supports Herdr):
+  - **Herdr TUI:** `herdr` CLI on `PATH`, running inside a Herdr session (`HERDR_ENV=1`), or
+  - **Herdr desktop app (`herdr-app`):** `hc` CLI on `PATH` with `HC_TERMINAL_ID` set.
+
 ## Installation
 
 ```bash
+# Install this fork
+pi install git:github.com/monk3yd/pi-interactive-subagents
+
+# Or install upstream from npm
 pi install npm:@jordyvanvorselen/pi-interactive-subagents
 ```
 
